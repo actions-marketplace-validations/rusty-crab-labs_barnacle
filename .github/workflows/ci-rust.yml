@@ -52,6 +52,12 @@ jobs:
           set -o pipefail
           cargo llvm-cov --workspace --locked --lcov --output-path lcov.info --fail-under-lines 90 2>&1 | tee cargo-test.log
 
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+
       - name: Build release CLI for dogfooding
         run: cargo build --release --locked -p barnacle_cli
 
