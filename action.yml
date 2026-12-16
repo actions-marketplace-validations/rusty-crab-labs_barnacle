@@ -1,0 +1,225 @@
+name: Barnacle CI Auditor
+description: Zero-config test, coverage, job timing, and cache summary for GitHub Actions PRs
+author: Rusty Crab Labs
+
+branding:
+  icon: anchor
+  color: orange
+
+inputs:
+  flag:
+    description: Logical component flag (e.g. rust, ui, python, go). Defaults to github.job.
+    required: false
+    default: ''
+  job-name:
+    description: Display name override for this job.
+    required: false
+    default: ''
+  junit:
+    description: JUnit XML report path or newline-separated globs.
+    required: false
+    default: ''
+  tests:
+    description: Test report path or newline-separated globs (JUnit XML or cargo test output).
+    required: false
+    default: ''
+  coverage:
+    description: Coverage report path or newline-separated globs (LCOV, cargo llvm-cov JSON, Cobertura XML).
+    required: false
+    default: ''
+  cache-hit:
+    description: Optional explicit cache hit boolean (e.g. steps.cache.outputs.cache-hit).
+    required: false
+    default: ''
+  comment:
+    description: Post or update the sticky PR comment when running on a pull request.
+    required: false
+    default: 'true'
+  step-summary:
+    description: Write the rendered Markdown report to GITHUB_STEP_SUMMARY.
+    required: false
+    default: 'true'
+  job-timing:
+    description: Fetch job duration, step timings, and cache steps from the GitHub Actions API.
+    required: false
+    default: 'true'
+  fail-on-test-failure:
+    description: Exit non-zero if any parsed test failed.
+    required: false
+    default: 'false'
+  fail-on-missing:
+    description: Exit non-zero if a report glob matches zero files.
+    required: false
+    default: 'false'
+  summary-out:
+    description: Optional file path where the JobSummary JSON should be written.
+    required: false
+    default: ''
+  version:
+    description: Release tag to download (e.g. 'v0.1.0' or 'latest'; defaults to action ref if tagged).
+    required: false
+    default: ''
+  repository:
+    description: GitHub repository hosting barnacle releases.
+    required: false
+    default: ''
+  binary:
+    description: Optional path to an already built barnacle binary (skips download).
+    required: false
+    default: ''
+  github-token:
+    description: GitHub token for reading workflow job timings and updating sticky PR comments.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  summary-path:
+    description: Path to the generated JobSummary JSON file.
+    value: ${{ steps.audit.outputs.summary-path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve barnacle binary
+      id: install
+      shell: bash
+      env:
+        INPUT_BINARY: ${{ inputs.binary }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        ACTION_REF: ${{ github.action_ref }}
+        ACTION_REPO: ${{ github.action_repository }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+
+        if [ -n "${INPUT_BINARY}" ]; then
+          echo "bin=${INPUT_BINARY}" >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+
+        repo="${INPUT_REPOSITORY:-${ACTION_REPO}}"
+        if [ -z "${repo}" ]; then
+          echo "::error::Unable to determine release repository; pass inputs.repository or inputs.binary."
+          exit 1
+        fi
+
+        version="${INPUT_VERSION}"
+        if [ -z "${version}" ]; then
+          if [[ "${ACTION_REF}" == v* ]]; then
+            version="${ACTION_REF}"
+          else
+            version="latest"
+          fi
+        fi
+
+        case "${RUNNER_OS}:${RUNNER_ARCH}" in
+          Linux:X64)    target="x86_64-unknown-linux-musl"; ext="tar.gz" ;;
+          Linux:ARM64)  target="aarch64-unknown-linux-musl"; ext="tar.gz" ;;
+          macOS:X64)    target="x86_64-apple-darwin"; ext="tar.gz" ;;
+          macOS:ARM64)  target="aarch64-apple-darwin"; ext="tar.gz" ;;
+          Windows:X64)  target="x86_64-pc-windows-msvc"; ext="zip" ;;
+          *)
+            echo "::error::Unsupported runner platform: ${RUNNER_OS}/${RUNNER_ARCH}"
+            exit 1
+            ;;
+        esac
+
+        archive="barnacle-${target}.${ext}"
+        if [ "${version}" = "latest" ]; then
+          base_url="https://github.com/${repo}/releases/latest/download"
+        else
+          base_url="https://github.com/${repo}/releases/download/${version}"
+        fi
+
+        install_dir="${RUNNER_TEMP}/barnacle-${version}-${target}"
+        if [ "${ext}" = "zip" ]; then
+          bin_path="${install_dir}/barnacle.exe"
+        else
+          bin_path="${install_dir}/barnacle"
+        fi
+        if [ -x "${bin_path}" ]; then
+          echo "bin=${bin_path}" >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+
+        mkdir -p "${install_dir}"
+        curl_args=(-fsSL --retry 3 --retry-delay 1)
+        if [ -n "${GH_TOKEN:-}" ]; then
+          curl_args+=(-H "Authorization: Bearer ${GH_TOKEN}")
+        fi
+
+        curl "${curl_args[@]}" "${base_url}/${archive}" -o "${install_dir}/${archive}"
+        curl "${curl_args[@]}" "${base_url}/SHA256SUMS.txt" -o "${install_dir}/SHA256SUMS.txt"
+
+        expected="$(grep " ${archive}$" "${install_dir}/SHA256SUMS.txt" | awk '{print $1}')"
+        if [ -z "${expected}" ]; then
+          echo "::error::Checksum entry for ${archive} not found in SHA256SUMS.txt"
+          exit 1
+        fi
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual="$(sha256sum "${install_dir}/${archive}" | awk '{print $1}')"
+        else
+          actual="$(shasum -a 256 "${install_dir}/${archive}" | awk '{print $1}')"
+        fi
+
+        if [ "${expected}" != "${actual}" ]; then
+          echo "::error::SHA256 mismatch for ${archive} (expected ${expected}, got ${actual})"
+          exit 1
+        fi
+
+        if [ "${ext}" = "zip" ]; then
+          unzip -qo "${install_dir}/${archive}" -d "${install_dir}"
+        else
+          tar -xzf "${install_dir}/${archive}" -C "${install_dir}"
+          chmod +x "${bin_path}"
+        fi
+
+        echo "bin=${bin_path}" >> "${GITHUB_OUTPUT}"
+
+    - name: Run barnacle audit
+      id: audit
+      shell: bash
+      env:
+        BARNACLE_BIN: ${{ steps.install.outputs.bin }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        INPUT_FLAG: ${{ inputs.flag }}
+        INPUT_JOB_NAME: ${{ inputs.job-name }}
+        INPUT_JUNIT: ${{ inputs.junit }}
+        INPUT_TESTS: ${{ inputs.tests }}
+        INPUT_COVERAGE: ${{ inputs.coverage }}
+        INPUT_CACHE_HIT: ${{ inputs.cache-hit }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_STEP_SUMMARY: ${{ inputs.step-summary }}
+        INPUT_JOB_TIMING: ${{ inputs.job-timing }}
+        INPUT_FAIL_ON_TEST_FAILURE: ${{ inputs.fail-on-test-failure }}
+        INPUT_FAIL_ON_MISSING: ${{ inputs.fail-on-missing }}
+        INPUT_SUMMARY_OUT: ${{ inputs.summary-out }}
+      run: |
+        set -euo pipefail
+
+        args=(run)
+        [ -n "${INPUT_FLAG:-}" ] && args+=(--flag "${INPUT_FLAG}")
+        [ -n "${INPUT_JOB_NAME:-}" ] && args+=(--job-name "${INPUT_JOB_NAME}")
+        [ -n "${INPUT_JUNIT:-}" ] && args+=(--junit "${INPUT_JUNIT}")
+        [ -n "${INPUT_TESTS:-}" ] && args+=(--tests "${INPUT_TESTS}")
+        [ -n "${INPUT_COVERAGE:-}" ] && args+=(--coverage "${INPUT_COVERAGE}")
+        [ -n "${INPUT_CACHE_HIT:-}" ] && args+=(--cache-hit "${INPUT_CACHE_HIT}")
+        [ "${INPUT_FAIL_ON_MISSING:-false}" != "true" ] && args+=(--allow-missing)
+        [ -n "${INPUT_JOB_TIMING:-}" ] && args+=(--job-timing "${INPUT_JOB_TIMING}")
+        [ -n "${INPUT_COMMENT:-}" ] && args+=(--comment "${INPUT_COMMENT}")
+        [ -n "${INPUT_STEP_SUMMARY:-}" ] && args+=(--step-summary "${INPUT_STEP_SUMMARY}")
+        [ "${INPUT_FAIL_ON_TEST_FAILURE:-false}" = "true" ] && args+=(--fail-on-test-failure)
+
+        summary_out="${INPUT_SUMMARY_OUT:-}"
+        if [ -z "${summary_out}" ]; then
+          summary_out="${RUNNER_TEMP:-/tmp}/barnacle-summary-${GITHUB_JOB:-job}.json"
+        fi
+        args+=(--out "${summary_out}")
+
+        "${BARNACLE_BIN}" "${args[@]}"
+
+        if [ -f "${summary_out}" ]; then
+          echo "summary-path=${summary_out}" >> "${GITHUB_OUTPUT}"
+        fi

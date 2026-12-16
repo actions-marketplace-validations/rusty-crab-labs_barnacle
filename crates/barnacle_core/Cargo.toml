@@ -1,0 +1,18 @@
+[package]
+name = "barnacle_core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pure CI test, coverage, and workflow timing parsers and data models for barnacle"
+
+[lints]
+workspace = true
+
+[dependencies]
+jiff.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

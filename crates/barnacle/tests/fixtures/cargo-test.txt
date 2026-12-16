@@ -1,0 +1,17 @@
+     Running unittests src/lib.rs (target/debug/deps/barnacle_core-a1b2c3d4)
+
+running 2 tests
+test smoke::passes ... ok <0.020s>
+test smoke::panics ... FAILED
+
+failures:
+
+---- smoke::panics stdout ----
+
+thread 'smoke::panics' panicked at src/lib.rs:14:5:
+expected valid token
+
+failures:
+    smoke::panics
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s

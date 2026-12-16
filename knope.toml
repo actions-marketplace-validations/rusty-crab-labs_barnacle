@@ -1,0 +1,16 @@
+# Release automation. On push to main, `knope release` reads the conventional
+# commits since the last tag, bumps the shared workspace version in lockstep,
+# updates CHANGELOG.md, tags, and creates the GitHub release.
+
+[package]
+versioned_files = [
+  "Cargo.toml",
+  { path = "Cargo.toml", dependency = "barnacle_core" },
+  { path = "Cargo.lock", dependency = "barnacle" },
+  { path = "Cargo.lock", dependency = "barnacle_core" },
+]
+changelog = "CHANGELOG.md"
+
+[github]
+owner = "rusty-crab-labs"
+repo = "barnacle"

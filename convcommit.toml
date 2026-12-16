@@ -1,0 +1,20 @@
+# Enforce Conventional Commits and present-tense imperative subjects
+# (used by the local prek hook and CI).
+subject_length = 50
+body_line_length = 72
+subject_capitalized = "disallow"
+subject_no_period = true
+imperative = true
+allowed_types = [
+  "build",
+  "chore",
+  "ci",
+  "docs",
+  "feat",
+  "fix",
+  "perf",
+  "refactor",
+  "revert",
+  "style",
+  "test",
+]

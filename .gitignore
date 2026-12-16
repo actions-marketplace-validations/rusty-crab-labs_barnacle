@@ -1,0 +1,14 @@
+# Rust
+target/
+**/*.rs.bk
+*.profraw
+*.profdata
+/lcov.info
+
+# Editor / IDE / OS
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store

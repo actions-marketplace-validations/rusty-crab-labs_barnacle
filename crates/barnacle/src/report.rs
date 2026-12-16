@@ -1,0 +1,711 @@
+//! Builds a typed summary view across one or more [`JobSummary`] inputs,
+//! renders it via [`crate::markdown`], and encodes deflate-compressed state for
+//! sticky pull request comments.
+
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+
+use barnacle_core::model::{
+    CacheStatus, JobSummary, SCHEMA_VERSION, SLOWEST_TESTS, TestRef, ratio,
+};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD_NO_PAD;
+use flate2::Compression;
+use flate2::read::DeflateDecoder;
+use flate2::write::DeflateEncoder;
+use serde::{Deserialize, Serialize};
+
+use crate::markdown::{Block, Document, bold, code, italic, link};
+
+pub const SUMMARY_MARKER: &str = "barnacle:summary";
+pub const COMMENT_MARKER: &str = "<!-- barnacle:summary -->";
+const STATE_TAG: &str = "barnacle:state:z1:";
+const STATE_COMMENT_PREFIX: &str = "<!-- barnacle:state:z1:";
+const STATE_COMMENT_SUFFIX: &str = " -->";
+/// Above 32 KB of raw JSON we drop per-test/step lists from stored state so
+/// compressed sticky comments stay far below GitHub's 65,536-byte ceiling.
+const COMPACT_RAW_JSON_BYTES: usize = 32_768;
+const MAX_DECOMPRESSED_STATE_BYTES: u64 = 256 * 1024;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct EmbeddedState {
+    schema: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_sha: Option<String>,
+    jobs: Vec<JobSummary>,
+}
+
+/// Pure view model computed from `[JobSummary]` before touching any Markdown
+/// formatting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryView {
+    pub commit: Option<CommitMeta>,
+    pub run: Option<RunMeta>,
+    pub rows: Vec<JobRow>,
+    pub totals: Option<TotalsRow>,
+    pub total_failed: u64,
+    pub failures: Vec<ListedTest>,
+    pub omitted_failures: u64,
+    pub total_flaky: u64,
+    pub flaky: Vec<ListedTest>,
+    pub slowest_tests: Vec<ListedTest>,
+    pub slowest_steps: Vec<JobSteps>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitMeta {
+    pub short_sha: String,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunMeta {
+    pub label: String,
+    pub run_id: u64,
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobRow {
+    pub job_name: String,
+    pub flag: String,
+    pub tests: String,
+    pub coverage: String,
+    pub duration: String,
+    pub cache: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TotalsRow {
+    pub job_count: usize,
+    pub tests: Option<String>,
+    pub coverage: Option<String>,
+    pub duration: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedTest {
+    pub flag: String,
+    pub name: String,
+    pub duration: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobSteps {
+    pub job_name: String,
+    pub steps: Vec<(String, String)>,
+}
+
+impl SummaryView {
+    pub fn build(jobs: &[JobSummary], repo_url: Option<&str>) -> Self {
+        let base_url = repo_url
+            .map(|u| u.trim().trim_end_matches('/'))
+            .filter(|u| !u.is_empty());
+
+        let commit = jobs
+            .iter()
+            .find_map(|j| j.head_sha.as_deref())
+            .map(|sha| CommitMeta {
+                short_sha: sha[..sha.len().min(7)].to_owned(),
+                url: base_url.map(|u| format!("{u}/commit/{sha}")),
+            });
+
+        let run = jobs.iter().find_map(|j| j.run_id).map(|run_id| {
+            let label = jobs
+                .iter()
+                .find_map(|j| j.workflow.as_deref())
+                .unwrap_or("Workflow run")
+                .to_owned();
+            RunMeta {
+                label,
+                run_id,
+                url: base_url.map(|u| format!("{u}/actions/runs/{run_id}")),
+            }
+        });
+
+        let mut rows = Vec::with_capacity(jobs.len());
+        let mut sum_passed = 0u64;
+        let mut sum_failed = 0u64;
+        let mut sum_skipped = 0u64;
+        let mut sum_flaky = 0u64;
+        let mut any_tests = false;
+
+        let mut cov_hit = 0u64;
+        let mut cov_all = 0u64;
+        let mut any_cov = false;
+
+        let mut sum_duration_ms = 0u64;
+        let mut any_duration = false;
+
+        let mut failures = Vec::new();
+        let mut flaky = Vec::new();
+        let mut slowest_raw: Vec<(&str, &TestRef)> = Vec::new();
+        let mut slowest_steps = Vec::new();
+
+        for job in jobs {
+            let tests = match &job.tests {
+                Some(t) => {
+                    any_tests = true;
+                    sum_passed += t.passed;
+                    sum_failed += t.failed;
+                    sum_skipped += t.skipped;
+                    sum_flaky += t.flaky;
+                    for item in &t.failures {
+                        failures.push(ListedTest::from_ref(&job.flag, item, true));
+                    }
+                    for item in &t.flaky_tests {
+                        flaky.push(ListedTest::from_ref(&job.flag, item, false));
+                    }
+                    for item in &t.slowest {
+                        slowest_raw.push((&job.flag, item));
+                    }
+                    format_tests_summary(t.passed, t.failed, t.skipped, t.flaky)
+                }
+                None => "-".to_owned(),
+            };
+
+            let coverage = match &job.coverage {
+                Some(c) if c.lines_total > 0 => {
+                    any_cov = true;
+                    cov_hit += c.lines_covered;
+                    cov_all += c.lines_total;
+                    format_coverage(c.lines_covered, c.lines_total)
+                }
+                _ => "-".to_owned(),
+            };
+
+            let duration = match &job.job {
+                Some(j) if j.duration_ms > 0 => {
+                    any_duration = true;
+                    sum_duration_ms += j.duration_ms;
+                    format_duration(j.duration_ms)
+                }
+                _ => match &job.tests {
+                    Some(t) if t.duration_ms > 0 => {
+                        format!("{} (tests)", format_duration(t.duration_ms))
+                    }
+                    _ => "-".to_owned(),
+                },
+            };
+
+            let cache = match &job.job {
+                Some(j) => format_cache(j.cache_status, j.cache_ms),
+                None => "-".to_owned(),
+            };
+
+            if let Some(timing) = &job.job
+                && !timing.slowest_steps.is_empty()
+            {
+                slowest_steps.push(JobSteps {
+                    job_name: job.job_name.clone(),
+                    steps: timing
+                        .slowest_steps
+                        .iter()
+                        .map(|s| (s.name.clone(), format_duration(s.duration_ms)))
+                        .collect(),
+                });
+            }
+
+            rows.push(JobRow {
+                job_name: job.job_name.clone(),
+                flag: job.flag.clone(),
+                tests,
+                coverage,
+                duration,
+                cache,
+            });
+        }
+
+        slowest_raw.sort_by(|a, b| {
+            b.1.duration_ms
+                .cmp(&a.1.duration_ms)
+                .then_with(|| a.1.name.cmp(&b.1.name))
+        });
+        slowest_raw.truncate(SLOWEST_TESTS);
+        let slowest_tests = slowest_raw
+            .into_iter()
+            .map(|(flag, r)| ListedTest::from_ref(flag, r, false))
+            .collect();
+
+        let totals = (jobs.len() > 1).then(|| TotalsRow {
+            job_count: jobs.len(),
+            tests: any_tests
+                .then(|| format_tests_summary(sum_passed, sum_failed, sum_skipped, sum_flaky)),
+            coverage: any_cov.then(|| format_coverage(cov_hit, cov_all)),
+            duration: any_duration.then(|| format_duration(sum_duration_ms)),
+        });
+
+        let omitted_failures = sum_failed.saturating_sub(failures.len() as u64);
+
+        Self {
+            commit,
+            run,
+            rows,
+            totals,
+            total_failed: sum_failed,
+            failures,
+            omitted_failures,
+            total_flaky: sum_flaky,
+            flaky,
+            slowest_tests,
+            slowest_steps,
+        }
+    }
+
+    pub fn to_document(&self, state_token: Option<&str>) -> Document {
+        let mut doc = Document::new();
+        doc.push(Block::HtmlComment(SUMMARY_MARKER.to_owned()));
+        doc.push(Block::Heading {
+            level: 2,
+            text: "Barnacle CI Summary".to_owned(),
+        });
+
+        if let Some(meta) = self.meta_paragraph() {
+            doc.push(Block::Paragraph(meta));
+        }
+
+        if self.rows.is_empty() {
+            doc.push(Block::Paragraph(italic("No job summaries recorded.")));
+            return doc;
+        }
+
+        let mut table_rows: Vec<Vec<String>> = self
+            .rows
+            .iter()
+            .map(|r| {
+                vec![
+                    code(&r.job_name),
+                    code(&r.flag),
+                    r.tests.clone(),
+                    r.coverage.clone(),
+                    r.duration.clone(),
+                    r.cache.clone(),
+                ]
+            })
+            .collect();
+
+        if let Some(totals) = &self.totals {
+            table_rows.push(vec![
+                bold(&format!("Total ({} jobs)", totals.job_count)),
+                "-".to_owned(),
+                totals.tests.as_deref().map_or_else(|| "-".to_owned(), bold),
+                totals
+                    .coverage
+                    .as_deref()
+                    .map_or_else(|| "-".to_owned(), bold),
+                totals
+                    .duration
+                    .as_deref()
+                    .map_or_else(|| "-".to_owned(), bold),
+                "-".to_owned(),
+            ]);
+        }
+
+        doc.push(Block::Table {
+            headers: vec!["Job", "Flag", "Tests", "Coverage", "Duration", "Cache"],
+            rows: table_rows,
+        });
+
+        if self.total_failed > 0 {
+            doc.push(Block::Heading {
+                level: 3,
+                text: format!("Failed tests ({})", self.total_failed),
+            });
+            let mut items: Vec<String> = self
+                .failures
+                .iter()
+                .map(ListedTest::render_bullet)
+                .collect();
+            if self.omitted_failures > 0 {
+                items.push(italic(&format!(
+                    "({} more failed tests omitted)",
+                    self.omitted_failures
+                )));
+            }
+            doc.push(Block::BulletList(items));
+        }
+
+        if self.total_flaky > 0 {
+            doc.push(Block::Heading {
+                level: 3,
+                text: format!("Flaky tests ({} passed on retry)", self.total_flaky),
+            });
+            let items = self.flaky.iter().map(ListedTest::render_bullet).collect();
+            doc.push(Block::BulletList(items));
+        }
+
+        let mut details_body = Vec::new();
+        if !self.slowest_tests.is_empty() {
+            details_body.push(Block::Paragraph(bold("Slowest tests")));
+            let items = self
+                .slowest_tests
+                .iter()
+                .map(ListedTest::render_slowest_bullet)
+                .collect();
+            details_body.push(Block::BulletList(items));
+        }
+        if !self.slowest_steps.is_empty() {
+            details_body.push(Block::Paragraph(bold("Slowest steps")));
+            let items = self
+                .slowest_steps
+                .iter()
+                .map(|js| {
+                    let steps: Vec<String> = js
+                        .steps
+                        .iter()
+                        .map(|(name, dur)| format!("{} ({dur})", code(name)))
+                        .collect();
+                    format!("{}: {}", code(&js.job_name), steps.join(", "))
+                })
+                .collect();
+            details_body.push(Block::BulletList(items));
+        }
+        if !details_body.is_empty() {
+            doc.push(Block::Details {
+                summary: "Slowest tests and job steps".to_owned(),
+                body: details_body,
+            });
+        }
+
+        if let Some(token) = state_token {
+            doc.push(Block::HtmlComment(format!("{STATE_TAG}{token}")));
+        }
+
+        doc
+    }
+
+    fn meta_paragraph(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(commit) = &self.commit {
+            let short = code(&commit.short_sha);
+            match &commit.url {
+                Some(url) => parts.push(format!("Commit: {}", link(&short, url))),
+                None => parts.push(format!("Commit: {short}")),
+            }
+        }
+        if let Some(run) = &self.run {
+            let text = format!("{} #{}", run.label, run.run_id);
+            match &run.url {
+                Some(url) => parts.push(format!("Run: {}", link(&text, url))),
+                None => parts.push(format!(
+                    "Run: {} {}",
+                    run.label,
+                    code(&format!("#{}", run.run_id))
+                )),
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join(" | "))
+    }
+}
+
+impl ListedTest {
+    fn from_ref(flag: &str, r: &TestRef, include_message: bool) -> Self {
+        Self {
+            flag: flag.to_owned(),
+            name: r.display_name(),
+            duration: (r.duration_ms > 0).then(|| format_duration(r.duration_ms)),
+            message: if include_message {
+                r.message.clone()
+            } else {
+                None
+            },
+        }
+    }
+
+    fn render_bullet(&self) -> String {
+        let tag = code(&format!("[{}]", self.flag));
+        let name = code(&self.name);
+        let dur = self
+            .duration
+            .as_deref()
+            .map_or_else(String::new, |d| format!(" ({d})"));
+        match &self.message {
+            Some(msg) => format!("{tag} {name}{dur} - {}", code(msg)),
+            None => format!("{tag} {name}{dur}"),
+        }
+    }
+
+    fn render_slowest_bullet(&self) -> String {
+        let tag = code(&format!("[{}]", self.flag));
+        let name = code(&self.name);
+        let dur = self.duration.as_deref().unwrap_or("0ms");
+        format!("{tag} {name} - {dur}")
+    }
+}
+
+/// Renders human-facing Markdown without an embedded state footer (used for
+/// `barnacle render`, `just demo`, and `$GITHUB_STEP_SUMMARY`).
+pub fn render_markdown(jobs: &[JobSummary], repo_url: Option<&str>) -> String {
+    SummaryView::build(jobs, repo_url)
+        .to_document(None)
+        .render()
+}
+
+/// Renders sticky PR comment Markdown including the deflate-compressed,
+/// base64-encoded state comment used for stateless multi-job rollups.
+pub fn render_sticky_comment(jobs: &[JobSummary], repo_url: Option<&str>) -> String {
+    let view = SummaryView::build(jobs, repo_url);
+    let state = (!jobs.is_empty()).then(|| encode_state(jobs));
+    view.to_document(state.as_deref()).render()
+}
+
+/// Extracts previously embedded [`JobSummary`] entries from a sticky PR comment
+/// body. Corrupt or incompatible state returns an empty Vec rather than failing
+/// the comment update.
+pub fn extract_summaries(comment_body: &str) -> Vec<JobSummary> {
+    let Some(start) = comment_body.find(STATE_COMMENT_PREFIX) else {
+        return Vec::new();
+    };
+    let rest = &comment_body[start + STATE_COMMENT_PREFIX.len()..];
+    let Some(end) = rest.find(STATE_COMMENT_SUFFIX) else {
+        return Vec::new();
+    };
+    let encoded = rest[..end].trim();
+    let Ok(compressed) = STANDARD_NO_PAD
+        .decode(encoded)
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(encoded))
+    else {
+        return Vec::new();
+    };
+    let mut decoder = DeflateDecoder::new(compressed.as_slice()).take(MAX_DECOMPRESSED_STATE_BYTES);
+    let mut json = Vec::new();
+    if decoder.read_to_end(&mut json).is_err() {
+        return Vec::new();
+    }
+    let Ok(state) = serde_json::from_slice::<EmbeddedState>(&json) else {
+        return Vec::new();
+    };
+    if state.schema != SCHEMA_VERSION {
+        return Vec::new();
+    }
+    state
+        .jobs
+        .into_iter()
+        .filter(|j| j.schema == SCHEMA_VERSION)
+        .collect()
+}
+
+/// Merges `existing` summaries (from an earlier PR comment) with `incoming`
+/// summaries. Pushing a new `head_sha` discards summaries from older commits.
+pub fn merge_summaries(existing: Vec<JobSummary>, incoming: Vec<JobSummary>) -> Vec<JobSummary> {
+    let active_sha = incoming
+        .iter()
+        .rev()
+        .find_map(|j| j.head_sha.as_deref())
+        .map(str::to_owned);
+
+    let mut by_key: BTreeMap<String, JobSummary> = BTreeMap::new();
+    for job in existing {
+        if job.schema != SCHEMA_VERSION {
+            continue;
+        }
+        if let (Some(active), Some(prev)) = (active_sha.as_deref(), job.head_sha.as_deref())
+            && active != prev
+        {
+            continue;
+        }
+        by_key.insert(job.key.clone(), job);
+    }
+    for job in incoming {
+        by_key.insert(job.key.clone(), job);
+    }
+    by_key.into_values().collect()
+}
+
+fn encode_state(jobs: &[JobSummary]) -> String {
+    let head_sha = jobs
+        .iter()
+        .find_map(|j| j.head_sha.as_deref())
+        .map(str::to_owned);
+    let full_state = EmbeddedState {
+        schema: SCHEMA_VERSION,
+        head_sha: head_sha.clone(),
+        jobs: jobs.to_vec(),
+    };
+    let mut raw = serde_json::to_vec(&full_state).unwrap_or_default();
+    if raw.len() > COMPACT_RAW_JSON_BYTES {
+        let compact_state = EmbeddedState {
+            schema: SCHEMA_VERSION,
+            head_sha,
+            jobs: jobs.iter().map(JobSummary::compact).collect(),
+        };
+        raw = serde_json::to_vec(&compact_state).unwrap_or_default();
+    }
+
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+    let _ = encoder.write_all(&raw);
+    let compressed = encoder.finish().unwrap_or_default();
+    STANDARD_NO_PAD.encode(compressed)
+}
+
+fn format_tests_summary(passed: u64, failed: u64, skipped: u64, flaky: u64) -> String {
+    let mut parts = Vec::new();
+    if failed > 0 {
+        parts.push(format!("FAIL {failed} failed"));
+        parts.push(format!("{passed} passed"));
+    } else {
+        parts.push(format!("PASS {passed} passed"));
+    }
+    if skipped > 0 {
+        parts.push(format!("{skipped} skipped"));
+    }
+    if flaky > 0 {
+        parts.push(format!("{flaky} flaky"));
+    }
+    parts.join(", ")
+}
+
+fn format_coverage(covered: u64, total: u64) -> String {
+    match ratio(covered, total) {
+        Some(pct) => format!("{pct:.1}% ({covered}/{total})"),
+        None => "-".to_owned(),
+    }
+}
+
+fn format_cache(status: CacheStatus, cache_ms: u64) -> String {
+    let label = match status {
+        CacheStatus::Hit => "hit",
+        CacheStatus::Miss => "miss",
+        CacheStatus::Unknown if cache_ms > 0 => "ran",
+        CacheStatus::Unknown => return "-".to_owned(),
+    };
+    if cache_ms > 0 {
+        format!("{label} ({})", format_duration(cache_ms))
+    } else {
+        label.to_owned()
+    }
+}
+
+pub fn format_duration(ms: u64) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1_000.0)
+    } else {
+        let total_secs = ms / 1_000;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}m {secs:02}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use barnacle_core::model::{
+        CoverageFormat, CoverageSummary, JobTiming, StepTiming, TestCase, TestStatus, TestSummary,
+    };
+
+    fn sample_job(flag: &str, sha: &str, failed: bool) -> JobSummary {
+        let mut job = JobSummary::new(format!("test-{flag}"), flag);
+        job.head_sha = Some(sha.to_owned());
+        job.run_id = Some(99);
+        job.workflow = Some("Verify workspace".to_owned());
+
+        let mut ok = TestCase::new("suite", "fast_ok", TestStatus::Passed);
+        ok.duration_ms = 120;
+        let mut flaky = TestCase::new("suite", "flaky_retry", TestStatus::Passed);
+        flaky.duration_ms = 350;
+        flaky.flaky = true;
+        let mut skipped = TestCase::new("suite", "ignored", TestStatus::Skipped);
+        skipped.duration_ms = 0;
+
+        let mut cases = vec![ok, flaky, skipped];
+        if failed {
+            let mut bad = TestCase::new("suite", "breaks", TestStatus::Failed);
+            bad.duration_ms = 450;
+            bad.message = Some("assertion `left == right` --> tricky".to_owned());
+            cases.push(bad);
+        }
+        job.tests = Some(TestSummary::from_cases(&cases));
+        job.coverage = Some(CoverageSummary {
+            formats: vec![CoverageFormat::Lcov],
+            files: 3,
+            lines_covered: 90,
+            lines_total: 100,
+            branches_covered: 0,
+            branches_total: 0,
+        });
+        job.job = Some(JobTiming {
+            name: format!("test-{flag}"),
+            duration_ms: 65_000,
+            queue_ms: 2_000,
+            slowest_steps: vec![StepTiming {
+                name: "Run tests".to_owned(),
+                duration_ms: 40_000,
+                conclusion: Some("success".to_owned()),
+            }],
+            cache_status: CacheStatus::Hit,
+            cache_ms: 2_500,
+        });
+        job
+    }
+
+    #[test]
+    fn render_markdown_omits_state_while_sticky_round_trips_deflated_state() {
+        let rust_job = sample_job("rust", "abcdef1234567", true);
+
+        let clean = render_markdown(std::slice::from_ref(&rust_job), None);
+        assert!(clean.starts_with(COMMENT_MARKER));
+        assert!(!clean.contains("barnacle:state:"));
+        assert!(clean.contains("``assertion `left == right` --> tricky``"));
+        assert!(clean.is_ascii());
+
+        let sticky = render_sticky_comment(
+            std::slice::from_ref(&rust_job),
+            Some("https://github.com/rusty-crab-labs/barnacle"),
+        );
+        assert!(sticky.contains(STATE_COMMENT_PREFIX));
+        assert!(sticky.is_ascii());
+
+        let extracted = extract_summaries(&sticky);
+        assert_eq!(extracted, vec![rust_job]);
+
+        let ui_job = sample_job("ui", "abcdef1234567", false);
+        let merged = merge_summaries(extracted, vec![ui_job]);
+        let view = SummaryView::build(&merged, None);
+        assert_eq!(view.rows.len(), 2);
+        let totals = view.totals.as_ref().unwrap();
+        assert_eq!(totals.job_count, 2);
+        assert_eq!(totals.coverage.as_deref(), Some("90.0% (180/200)"));
+        assert_eq!(totals.duration.as_deref(), Some("2m 10s"));
+    }
+
+    #[test]
+    fn drops_previous_commit_jobs_and_rejects_corrupt_state() {
+        let old_job = sample_job("rust", "1111111", true);
+        let mut wrong_schema = sample_job("old", "2222222", false);
+        wrong_schema.schema = 999;
+        let new_job = sample_job("ui", "2222222", false);
+        let merged = merge_summaries(vec![old_job, wrong_schema], vec![new_job]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].flag, "ui");
+
+        assert!(extract_summaries("no state here").is_empty());
+        assert!(extract_summaries("<!-- barnacle:state:z1:not-base64!!! -->").is_empty());
+        assert!(extract_summaries("<!-- barnacle:state:z1:AAAA -->").is_empty());
+        assert!(render_markdown(&[], None).contains("_No job summaries recorded._"));
+    }
+
+    #[test]
+    fn compacts_oversized_state_and_formats_cache_variants() {
+        let mut jobs = Vec::new();
+        for idx in 0..80 {
+            let mut j = sample_job(&format!("job-{idx:02}"), "abcdef1", true);
+            j.job.as_mut().unwrap().cache_status = if idx % 2 == 0 {
+                CacheStatus::Miss
+            } else {
+                CacheStatus::Unknown
+            };
+            jobs.push(j);
+        }
+        let sticky = render_sticky_comment(&jobs, None);
+        assert!(sticky.len() < 65_536);
+        let extracted = extract_summaries(&sticky);
+        assert_eq!(extracted.len(), 80);
+        // Compaction strips failure details while keeping counts intact.
+        assert!(extracted[0].tests.as_ref().unwrap().failures.is_empty());
+        assert_eq!(extracted[0].tests.as_ref().unwrap().failed, 1);
+    }
+}

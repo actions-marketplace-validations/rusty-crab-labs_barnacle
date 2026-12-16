@@ -1,0 +1,445 @@
+//! Data model shared by the parsers, the report renderer, and the JSON
+//! summary that each CI job emits.
+
+use serde::{Deserialize, Serialize};
+
+/// Bumped when [`JobSummary`] changes incompatibly. Summaries embedded in
+/// older PR comments with a different version are dropped on merge.
+pub const SCHEMA_VERSION: u32 = 1;
+/// Cap on failed and flaky tests listed per job, to keep PR comments well
+/// under GitHub's 65536 character limit.
+pub const MAX_LISTED_TESTS: usize = 20;
+pub const SLOWEST_TESTS: usize = 5;
+pub const SLOWEST_STEPS: usize = 3;
+const MESSAGE_MAX_CHARS: usize = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TestStatus {
+    Passed,
+    Failed,
+    Skipped,
+}
+
+/// One test result as reported by a test runner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestCase {
+    pub suite: String,
+    pub name: String,
+    pub status: TestStatus,
+    pub duration_ms: u64,
+    /// Passed only after one or more retries within the same run.
+    pub flaky: bool,
+    pub message: Option<String>,
+}
+
+impl TestCase {
+    pub fn new(suite: impl Into<String>, name: impl Into<String>, status: TestStatus) -> Self {
+        Self {
+            suite: suite.into(),
+            name: name.into(),
+            status,
+            duration_ms: 0,
+            flaky: false,
+            message: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestRef {
+    pub suite: String,
+    pub name: String,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl TestRef {
+    pub fn display_name(&self) -> String {
+        if self.suite.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{}::{}", self.suite, self.name)
+        }
+    }
+}
+
+impl From<&TestCase> for TestRef {
+    fn from(case: &TestCase) -> Self {
+        Self {
+            suite: case.suite.clone(),
+            name: case.name.clone(),
+            duration_ms: case.duration_ms,
+            message: case.message.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestSummary {
+    pub total: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    pub flaky: u64,
+    /// Sum of per-test durations, not wall-clock time.
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<TestRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flaky_tests: Vec<TestRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slowest: Vec<TestRef>,
+}
+
+impl TestSummary {
+    pub fn from_cases(cases: &[TestCase]) -> Self {
+        let mut summary = Self::default();
+        for case in cases {
+            summary.total += 1;
+            summary.duration_ms += case.duration_ms;
+            match case.status {
+                TestStatus::Passed => summary.passed += 1,
+                TestStatus::Failed => summary.failed += 1,
+                TestStatus::Skipped => summary.skipped += 1,
+            }
+            if case.flaky {
+                summary.flaky += 1;
+            }
+        }
+        summary.failures = cases
+            .iter()
+            .filter(|c| c.status == TestStatus::Failed)
+            .take(MAX_LISTED_TESTS)
+            .map(TestRef::from)
+            .collect();
+        summary.flaky_tests = cases
+            .iter()
+            .filter(|c| c.flaky)
+            .take(MAX_LISTED_TESTS)
+            .map(TestRef::from)
+            .collect();
+
+        let mut timed: Vec<&TestCase> = cases
+            .iter()
+            .filter(|c| c.status != TestStatus::Skipped && c.duration_ms > 0)
+            .collect();
+        timed.sort_by(|a, b| {
+            b.duration_ms
+                .cmp(&a.duration_ms)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        summary.slowest = timed
+            .into_iter()
+            .take(SLOWEST_TESTS)
+            .map(|c| TestRef {
+                message: None,
+                ..TestRef::from(c)
+            })
+            .collect();
+        summary
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CoverageFormat {
+    Lcov,
+    LlvmCovJson,
+    Cobertura,
+}
+
+impl CoverageFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lcov => "lcov",
+            Self::LlvmCovJson => "llvm-cov-json",
+            Self::Cobertura => "cobertura",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileCoverage {
+    pub path: String,
+    pub lines_covered: u64,
+    pub lines_total: u64,
+    pub branches_covered: u64,
+    pub branches_total: u64,
+}
+
+/// Parsed coverage report, normalized to per-file totals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverageReport {
+    pub format: CoverageFormat,
+    pub files: Vec<FileCoverage>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageSummary {
+    pub formats: Vec<CoverageFormat>,
+    pub files: u64,
+    pub lines_covered: u64,
+    pub lines_total: u64,
+    pub branches_covered: u64,
+    pub branches_total: u64,
+}
+
+impl CoverageSummary {
+    pub fn line_pct(&self) -> Option<f64> {
+        ratio(self.lines_covered, self.lines_total)
+    }
+
+    pub fn branch_pct(&self) -> Option<f64> {
+        ratio(self.branches_covered, self.branches_total)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheStatus {
+    Hit,
+    Miss,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepTiming {
+    pub name: String,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobTiming {
+    /// Job display name as shown in the GitHub UI (includes matrix values).
+    pub name: String,
+    /// Wall-clock time from job start until the report was generated.
+    pub duration_ms: u64,
+    pub queue_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slowest_steps: Vec<StepTiming>,
+    #[serde(default)]
+    pub cache_status: CacheStatus,
+    /// Time spent in steps whose name mentions a cache (restore and save).
+    #[serde(default)]
+    pub cache_ms: u64,
+}
+
+/// Everything one CI job reports. This is the unit that is serialized to
+/// disk by `barnacle analyze`, embedded in the sticky PR comment, and later
+/// sent to the ingest API.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobSummary {
+    pub schema: u32,
+    /// Stable identity within a commit, used to replace a job's previous
+    /// section on re-runs.
+    pub key: String,
+    pub flag: String,
+    pub job_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests: Option<TestSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<JobTiming>,
+}
+
+impl JobSummary {
+    pub fn new(job_name: impl Into<String>, flag: impl Into<String>) -> Self {
+        let job_name = job_name.into();
+        let flag = flag.into();
+        Self {
+            schema: SCHEMA_VERSION,
+            key: Self::key_for(&job_name, &flag),
+            flag,
+            job_name,
+            workflow: None,
+            run_id: None,
+            run_attempt: None,
+            head_sha: None,
+            tests: None,
+            coverage: None,
+            job: None,
+        }
+    }
+
+    pub fn key_for(job_name: &str, flag: &str) -> String {
+        if job_name == flag {
+            job_name.to_owned()
+        } else {
+            format!("{job_name} [{flag}]")
+        }
+    }
+
+    /// Drops per-test and per-step lists, keeping only counts.
+    pub fn compact(&self) -> Self {
+        let mut job = self.clone();
+        if let Some(tests) = job.tests.as_mut() {
+            tests.failures.clear();
+            tests.flaky_tests.clear();
+            tests.slowest.clear();
+        }
+        if let Some(timing) = job.job.as_mut() {
+            timing.slowest_steps.clear();
+        }
+        job
+    }
+}
+
+pub fn ratio(covered: u64, total: u64) -> Option<f64> {
+    (total > 0).then(|| covered as f64 * 100.0 / total as f64)
+}
+
+pub fn seconds_to_ms(seconds: f64) -> u64 {
+    if seconds.is_finite() && seconds > 0.0 {
+        (seconds * 1000.0).round() as u64
+    } else {
+        0
+    }
+}
+
+/// First non-empty line of `text`, truncated for display.
+pub fn short_message(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(truncate_chars(line, MESSAGE_MAX_CHARS))
+}
+
+pub fn truncate_chars(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((idx, _)) => format!("{}...", &text[..idx]),
+        None => text.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn case(name: &str, status: TestStatus, ms: u64) -> TestCase {
+        TestCase {
+            duration_ms: ms,
+            ..TestCase::new("suite", name, status)
+        }
+    }
+
+    #[test]
+    fn summary_counts_and_orders_slowest() {
+        let mut flaky = case("flaky", TestStatus::Passed, 5);
+        flaky.flaky = true;
+        let cases = vec![
+            case("a", TestStatus::Passed, 10),
+            case("b", TestStatus::Failed, 30),
+            case("c", TestStatus::Skipped, 99),
+            flaky,
+        ];
+        let s = TestSummary::from_cases(&cases);
+        assert_eq!(
+            (s.total, s.passed, s.failed, s.skipped, s.flaky),
+            (4, 2, 1, 1, 1)
+        );
+        assert_eq!(s.duration_ms, 144);
+        assert_eq!(s.failures.len(), 1);
+        assert_eq!(s.flaky_tests[0].name, "flaky");
+        let slowest: Vec<_> = s.slowest.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(slowest, ["b", "a", "flaky"]);
+    }
+
+    #[test]
+    fn truncates_on_char_boundary() {
+        assert_eq!(truncate_chars("abcdef", 3), "abc...");
+        assert_eq!(truncate_chars("ab", 3), "ab");
+        assert_eq!(
+            truncate_chars("\u{e9}\u{e9}\u{e9}\u{e9}", 2),
+            "\u{e9}\u{e9}..."
+        );
+    }
+
+    #[test]
+    fn short_message_skips_blank_lines() {
+        assert_eq!(short_message("\n  boom  \nmore").as_deref(), Some("boom"));
+        assert_eq!(short_message("  \n"), None);
+    }
+
+    #[test]
+    fn key_includes_flag_only_when_different() {
+        assert_eq!(JobSummary::key_for("rust", "rust"), "rust");
+        assert_eq!(
+            JobSummary::key_for("Test (ubuntu)", "rust"),
+            "Test (ubuntu) [rust]"
+        );
+    }
+
+    #[test]
+    fn helpers_cover_edge_cases_and_compaction() {
+        assert_eq!(CoverageFormat::Lcov.as_str(), "lcov");
+        assert_eq!(CoverageFormat::LlvmCovJson.as_str(), "llvm-cov-json");
+        assert_eq!(CoverageFormat::Cobertura.as_str(), "cobertura");
+
+        let cov = CoverageSummary {
+            formats: vec![CoverageFormat::Lcov],
+            files: 1,
+            lines_covered: 3,
+            lines_total: 4,
+            branches_covered: 0,
+            branches_total: 0,
+        };
+        assert_eq!(cov.line_pct(), Some(75.0));
+        assert_eq!(cov.branch_pct(), None);
+
+        let bare = TestRef {
+            suite: String::new(),
+            name: "only_name".to_owned(),
+            duration_ms: 0,
+            message: None,
+        };
+        assert_eq!(bare.display_name(), "only_name");
+        assert_eq!(
+            TestRef {
+                suite: "pkg".to_owned(),
+                ..bare
+            }
+            .display_name(),
+            "pkg::only_name"
+        );
+
+        assert_eq!(seconds_to_ms(-1.0), 0);
+        assert_eq!(seconds_to_ms(f64::NAN), 0);
+        assert_eq!(seconds_to_ms(0.125), 125);
+
+        let mut job = JobSummary::new("rust", "rust");
+        job.tests = Some(TestSummary::from_cases(&[case(
+            "t",
+            TestStatus::Failed,
+            10,
+        )]));
+        job.job = Some(JobTiming {
+            name: "rust".to_owned(),
+            duration_ms: 100,
+            queue_ms: 0,
+            slowest_steps: vec![StepTiming {
+                name: "step".to_owned(),
+                duration_ms: 50,
+                conclusion: None,
+            }],
+            cache_status: CacheStatus::Hit,
+            cache_ms: 0,
+        });
+        let compacted = job.compact();
+        assert!(compacted.tests.as_ref().unwrap().failures.is_empty());
+        assert!(compacted.tests.as_ref().unwrap().slowest.is_empty());
+        assert!(compacted.job.as_ref().unwrap().slowest_steps.is_empty());
+        assert_eq!(compacted.tests.unwrap().failed, 1);
+    }
+}

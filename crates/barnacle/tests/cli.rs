@@ -1,0 +1,544 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use barnacle::run_from_args;
+use barnacle_core::model::JobSummary;
+
+fn barnacle_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_barnacle")
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name)
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "barnacle-test-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn analyze_and_render_multi_job_rollup_without_state_blob() {
+    let dir = temp_dir("rollup");
+    let rust_json = dir.join("rust.json");
+    let ui_json = dir.join("ui.json");
+    let md_out = dir.join("comment.md");
+
+    run_from_args([
+        "barnacle",
+        "analyze",
+        "--flag",
+        "rust",
+        "--job-name",
+        "Verify Rust",
+        "--head-sha",
+        "abc1234def5678",
+        "--job-timing",
+        "false",
+        "--junit",
+        fixture("nextest-junit.xml").to_str().unwrap(),
+        "--coverage",
+        fixture("lcov.info").to_str().unwrap(),
+        "--coverage",
+        fixture("llvm-cov.json").to_str().unwrap(),
+        "--out",
+        rust_json.to_str().unwrap(),
+    ])
+    .unwrap();
+
+    run_from_args([
+        "barnacle",
+        "analyze",
+        "--flag",
+        "ui",
+        "--job-name",
+        "Verify UI",
+        "--head-sha",
+        "abc1234def5678",
+        "--job-timing",
+        "false",
+        "--tests",
+        fixture("cargo-test.txt").to_str().unwrap(),
+        "--coverage",
+        fixture("cobertura.xml").to_str().unwrap(),
+        "--out",
+        ui_json.to_str().unwrap(),
+    ])
+    .unwrap();
+
+    // Pre-existing sticky comment file to test `--existing` state merge in `render`.
+    let existing_sticky = dir.join("existing.md");
+    let py_job = JobSummary {
+        head_sha: Some("abc1234def5678".to_owned()),
+        ..JobSummary::new("Verify Python", "python")
+    };
+    fs::write(
+        &existing_sticky,
+        barnacle::report::render_sticky_comment(&[py_job], None),
+    )
+    .unwrap();
+
+    let glob_arg = format!("{}/*.json", dir.display());
+    run_from_args([
+        "barnacle",
+        "render",
+        "--summary",
+        &glob_arg,
+        "--existing",
+        existing_sticky.to_str().unwrap(),
+        "--repo-url",
+        "https://github.com/rusty-crab-labs/barnacle",
+        "--out",
+        md_out.to_str().unwrap(),
+    ])
+    .unwrap();
+
+    let markdown = fs::read_to_string(&md_out).unwrap();
+    assert!(markdown.starts_with("<!-- barnacle:summary -->"));
+    assert!(!markdown.contains("barnacle:state:"));
+    assert!(markdown.contains("`Verify Rust`"));
+    assert!(markdown.contains("`Verify UI`"));
+    assert!(markdown.contains("`Verify Python`"));
+    assert!(markdown.contains("**Total (3 jobs)**"));
+    assert!(markdown.contains("81/95"));
+    assert!(markdown.contains("### Failed tests (2)"));
+    assert!(markdown.contains("### Flaky tests (1 passed on retry)"));
+    assert!(markdown.is_ascii());
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn missing_patterns_and_fail_on_test_failure_flags() {
+    let dir = temp_dir("errors");
+    let out_json = dir.join("out.json");
+    let missing = dir.join("missing-*.xml");
+
+    // Without --allow-missing, an unmatched glob fails.
+    let err = run_from_args([
+        "barnacle",
+        "analyze",
+        "--job-timing",
+        "false",
+        "--junit",
+        missing.to_str().unwrap(),
+        "--out",
+        out_json.to_str().unwrap(),
+    ])
+    .unwrap_err();
+    assert!(err.to_string().contains("matched no files"));
+
+    // With --allow-missing, it warns and writes a valid summary.
+    run_from_args([
+        "barnacle",
+        "analyze",
+        "--allow-missing",
+        "--job-timing",
+        "false",
+        "--junit",
+        missing.to_str().unwrap(),
+        "--out",
+        out_json.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert!(out_json.is_file());
+
+    // `--fail-on-test-failure` fails when parsed report contains a failed test.
+    let fail_err = run_from_args([
+        "barnacle",
+        "run",
+        "--comment",
+        "false",
+        "--step-summary",
+        "false",
+        "--job-timing",
+        "false",
+        "--fail-on-test-failure",
+        "--junit",
+        fixture("nextest-junit.xml").to_str().unwrap(),
+        "--out",
+        out_json.to_str().unwrap(),
+    ])
+    .unwrap_err();
+    assert!(fail_err.to_string().contains("failed test(s) reported"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[derive(Default)]
+struct MockState {
+    comments: Vec<(u64, String)>,
+    next_id: u64,
+    patches: usize,
+    posts: usize,
+    deletes: usize,
+}
+
+#[test]
+fn sticky_comment_creates_merges_and_cleans_duplicates_over_http() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // Seed with 0 comments initially; Job 1 POSTs, then we inject a raced
+    // duplicate comment before Job 2 runs `barnacle comment` so duplicate
+    // cleanup (`DELETE`) is also verified.
+    let state = Arc::new(Mutex::new(MockState {
+        comments: Vec::new(),
+        next_id: 100,
+        patches: 0,
+        posts: 0,
+        deletes: 0,
+    }));
+
+    let server_state = Arc::clone(&state);
+    let server = thread::spawn(move || {
+        // Job 1 (`run`): GET jobs, GET comments, POST comment.
+        // Job 2 (`run`): GET jobs (unmatched job warning), GET comments (2 markers),
+        //                PATCH primary, DELETE duplicate.
+        for _ in 0..7 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (method, path, body) = read_http_request(&mut stream);
+            let mut st = server_state.lock().unwrap();
+
+            let response_body = if method == "GET" && path.contains("/actions/runs/") {
+                r#"{
+                  "total_count": 1,
+                  "jobs": [
+                    {
+                      "name": "Rust tests",
+                      "status": "in_progress",
+                      "runner_name": "runner-rust",
+                      "created_at": "2026-12-15T00:00:00Z",
+                      "started_at": "2026-12-15T00:00:02Z",
+                      "completed_at": "2026-12-15T00:00:42Z",
+                      "steps": [
+                        {
+                          "name": "Run nextest",
+                          "conclusion": "success",
+                          "started_at": "2026-12-15T00:00:10Z",
+                          "completed_at": "2026-12-15T00:00:40Z"
+                        }
+                      ]
+                    }
+                  ]
+                }"#
+                .to_owned()
+            } else if method == "GET" && path.contains("/issues/7/comments") {
+                let items: Vec<serde_json::Value> = st
+                    .comments
+                    .iter()
+                    .map(|(id, text)| {
+                        serde_json::json!({
+                            "id": id,
+                            "body": text,
+                            "html_url": format!("https://github.com/o/r/pull/7#issuecomment-{id}")
+                        })
+                    })
+                    .collect();
+                serde_json::to_string(&items).unwrap()
+            } else if method == "POST" && path == "/repos/o/r/issues/7/comments" {
+                st.posts += 1;
+                let id = st.next_id;
+                st.next_id += 1;
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let comment_body = parsed["body"].as_str().unwrap().to_owned();
+                st.comments.push((id, comment_body.clone()));
+
+                // Simulate a parallel job that raced and created a second marker comment.
+                let raced_job = JobSummary {
+                    head_sha: Some("deadbeef1234".to_owned()),
+                    ..JobSummary::new("Go tests", "go")
+                };
+                let dup_body = barnacle::report::render_sticky_comment(&[raced_job], None);
+                let dup_id = st.next_id;
+                st.next_id += 1;
+                st.comments.push((dup_id, dup_body));
+
+                serde_json::json!({
+                    "id": id,
+                    "body": comment_body,
+                    "html_url": format!("https://github.com/o/r/pull/7#issuecomment-{id}")
+                })
+                .to_string()
+            } else if method == "PATCH" && path.starts_with("/repos/o/r/issues/comments/") {
+                st.patches += 1;
+                let id: u64 = path.rsplit('/').next().unwrap().parse().unwrap();
+                let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                let comment_body = parsed["body"].as_str().unwrap().to_owned();
+                for (cid, existing) in &mut st.comments {
+                    if *cid == id {
+                        *existing = comment_body.clone();
+                    }
+                }
+                serde_json::json!({
+                    "id": id,
+                    "body": comment_body,
+                    "html_url": format!("https://github.com/o/r/pull/7#issuecomment-{id}")
+                })
+                .to_string()
+            } else if method == "DELETE" && path.starts_with("/repos/o/r/issues/comments/") {
+                st.deletes += 1;
+                let id: u64 = path.rsplit('/').next().unwrap().parse().unwrap();
+                st.comments.retain(|(cid, _)| *cid != id);
+                String::new()
+            } else {
+                panic!("unexpected HTTP request: {method} {path}");
+            };
+
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+
+    let dir = temp_dir("sticky");
+    let step_summary = dir.join("step_summary.md");
+    let event_file = dir.join("event.json");
+    fs::write(
+        &event_file,
+        r#"{"pull_request":{"number":7,"head":{"sha":"deadbeef1234"}}}"#,
+    )
+    .unwrap();
+    let api_url = format!("http://{addr}");
+
+    let status1 = Command::new(barnacle_bin())
+        .args([
+            "run",
+            "--flag",
+            "rust",
+            "--junit",
+            fixture("nextest-junit.xml").to_str().unwrap(),
+            "--coverage",
+            fixture("lcov.info").to_str().unwrap(),
+            "--cache-hit",
+            "true",
+            "--repo",
+            "o/r",
+            "--run-id",
+            "555",
+            "--api-url",
+            &api_url,
+            "--github-token",
+            "test-token",
+            "--out",
+            dir.join("rust.json").to_str().unwrap(),
+        ])
+        .env("RUNNER_NAME", "runner-rust")
+        .env("GITHUB_EVENT_PATH", &event_file)
+        .env("GITHUB_STEP_SUMMARY", &step_summary)
+        .status()
+        .unwrap();
+    assert!(status1.success());
+
+    let status2 = Command::new(barnacle_bin())
+        .args([
+            "run",
+            "--flag",
+            "ui",
+            "--coverage",
+            fixture("cobertura.xml").to_str().unwrap(),
+            "--repo",
+            "o/r",
+            "--run-id",
+            "555",
+            "--api-url",
+            &api_url,
+            "--github-token",
+            "test-token",
+            "--out",
+            dir.join("ui.json").to_str().unwrap(),
+        ])
+        .env("RUNNER_NAME", "runner-unmatched")
+        .env("GITHUB_EVENT_PATH", &event_file)
+        .env("GITHUB_STEP_SUMMARY", &step_summary)
+        .env("GITHUB_ACTIONS", "true")
+        .status()
+        .unwrap();
+    assert!(status2.success());
+
+    server.join().unwrap();
+
+    // Step summary has no embedded state blob.
+    let step_md = fs::read_to_string(&step_summary).unwrap();
+    assert!(!step_md.contains("barnacle:state:"));
+
+    let st = state.lock().unwrap();
+    assert_eq!(st.posts, 1);
+    assert_eq!(st.patches, 1);
+    assert_eq!(st.deletes, 1);
+    assert_eq!(st.comments.len(), 1);
+    let final_comment = &st.comments[0].1;
+    assert!(final_comment.contains("`Rust tests`"));
+    assert!(final_comment.contains("`Go tests`"));
+    assert!(final_comment.contains("`ui`"));
+    assert!(final_comment.contains("**Total (3 jobs)**"));
+    assert!(final_comment.contains("barnacle:state:z1:"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn comment_subcommand_handles_non_pr_and_403_fork_permissions() {
+    let dir = temp_dir("fork");
+    let summary_json = dir.join("job.json");
+    let step_summary = dir.join("step.md");
+
+    run_from_args([
+        "barnacle",
+        "analyze",
+        "--flag",
+        "rust",
+        "--job-timing",
+        "false",
+        "--coverage",
+        fixture("lcov.info").to_str().unwrap(),
+        "--out",
+        summary_json.to_str().unwrap(),
+    ])
+    .unwrap();
+
+    // 1. Non-PR push (`refs/heads/main`): writes step summary and exits 0 with zero HTTP calls.
+    let status = Command::new(barnacle_bin())
+        .args([
+            "comment",
+            "--summary",
+            summary_json.to_str().unwrap(),
+            "--repo",
+            "o/r",
+            "--github-token",
+            "t",
+            "--api-url",
+            "http://127.0.0.1:1",
+        ])
+        .env_remove("GITHUB_EVENT_PATH")
+        .env("GITHUB_REF", "refs/heads/main")
+        .env("GITHUB_STEP_SUMMARY", &step_summary)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(step_summary.is_file());
+
+    // 2. Fork PR where POST returns 403: succeeds with warning by default, fails with --strict-permissions.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        // Two runs: (GET comments -> 200 [], POST -> 403) x 2.
+        for _ in 0..2 {
+            let (mut s1, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut s1);
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]",
+            )
+            .unwrap();
+
+            let (mut s2, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut s2);
+            let err_body = r#"{"message":"Resource not accessible by integration"}"#;
+            let reply = format!(
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err_body.len(),
+                err_body
+            );
+            s2.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+
+    let api_url = format!("http://{addr}");
+    run_from_args([
+        "barnacle",
+        "comment",
+        "--summary",
+        summary_json.to_str().unwrap(),
+        "--repo",
+        "o/r",
+        "--pr",
+        "12",
+        "--github-token",
+        "fork-token",
+        "--api-url",
+        &api_url,
+        "--step-summary",
+        "false",
+    ])
+    .unwrap();
+
+    let strict_err = run_from_args([
+        "barnacle",
+        "comment",
+        "--summary",
+        summary_json.to_str().unwrap(),
+        "--repo",
+        "o/r",
+        "--pr",
+        "12",
+        "--github-token",
+        "fork-token",
+        "--api-url",
+        &api_url,
+        "--step-summary",
+        "false",
+        "--strict-permissions",
+    ])
+    .unwrap_err();
+    assert!(strict_err.to_string().contains("lacks permission"));
+
+    server.join().unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String, String) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end;
+    loop {
+        let n = stream.read(&mut chunk).unwrap();
+        assert!(n > 0, "unexpected EOF reading HTTP headers");
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+    }
+    let header_str = std::str::from_utf8(&buf[..header_end]).unwrap();
+    let mut lines = header_str.lines();
+    let request_line = lines.next().unwrap();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap().to_owned();
+    let path = parts.next().unwrap().to_owned();
+
+    let mut content_length = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse().unwrap();
+        }
+    }
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut chunk).unwrap();
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body = String::from_utf8(buf[header_end..header_end + content_length].to_vec()).unwrap();
+    (method, path, body)
+}

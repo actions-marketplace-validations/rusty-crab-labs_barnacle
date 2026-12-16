@@ -1,0 +1,66 @@
+name: Verify Rust workspace
+
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'action.yml'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/ci-rust.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/**'
+      - 'action.yml'
+      - 'Cargo.*'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/ci-rust.yml'
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  test-rust:
+    name: Run clippy, coverage, and tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - name: Set up Rust cache
+        id: cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run tests with 90 percent line coverage gate
+        run: |
+          set -o pipefail
+          cargo llvm-cov --workspace --locked --lcov --output-path lcov.info --fail-under-lines 90 2>&1 | tee cargo-test.log
+
+      - name: Build release CLI for dogfooding
+        run: cargo build --release --locked -p barnacle
+
+      - name: Audit CI run with barnacle
+        if: always()
+        uses: ./
+        with:
+          binary: ${{ github.workspace }}/target/release/barnacle
+          flag: rust
+          tests: cargo-test.log
+          coverage: lcov.info
+          cache-hit: ${{ steps.cache.outputs.cache-hit }}

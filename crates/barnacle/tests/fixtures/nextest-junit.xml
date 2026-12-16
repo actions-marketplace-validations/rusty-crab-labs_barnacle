@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="5" failures="1" errors="0" time="1.842">
+  <testsuite name="barnacle_core" tests="5" disabled="1" errors="0" failures="1">
+    <testcase name="coverage::parses_lcov" classname="barnacle_core" time="0.014"/>
+    <testcase name="coverage::parses_cobertura" classname="barnacle_core" time="0.028"/>
+    <testcase name="report::renders_table" classname="barnacle_core" time="0.410">
+      <flakyFailure message="temporary port collision" type="test failure"/>
+    </testcase>
+    <testcase name="junit::handles_malformed_entity" classname="barnacle_core" time="1.390">
+      <failure message="assertion `left == right` failed at crates/barnacle_core/src/junit.rs:42:9" type="test failure"/>
+    </testcase>
+    <testcase name="network::live_github_smoke" classname="barnacle_core" time="0.000">
+      <skipped/>
+    </testcase>
+  </testsuite>
+</testsuites>

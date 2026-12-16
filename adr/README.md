@@ -1,0 +1,9 @@
+# Architecture Decision Records
+
+Significant architectural decisions are recorded here using the
+[Nygard format](https://cognitect.com/blog/2011/11/15/documenting-architecture-decisions)
+(see [`template.md`](./template.md)).
+
+## ADRs
+
+- [0001](./0001-stateless-pr-comment-aggregation.md) - Stateless pull request comment aggregation and core boundary

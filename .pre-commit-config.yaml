@@ -1,0 +1,47 @@
+# Local git hooks, managed by prek (https://github.com/j178/prek) - a fast, Rust,
+# no-Python reimplementation of pre-commit. Enable once with: prek install
+default_install_hook_types: [pre-commit, commit-msg, pre-push]
+
+repos:
+  - repo: https://github.com/crate-ci/typos
+    rev: v1.49.0
+    hooks:
+      - id: typos
+        stages: [pre-commit]
+
+  - repo: https://github.com/rolandjitsu/convcommit
+    rev: v0.1.2
+    hooks:
+      - id: convcommit
+        stages: [commit-msg]
+      - id: convcommit
+        alias: convcommit-range
+        name: convcommit (whole push range)
+        stages: [pre-push]
+        always_run: true
+        pass_filenames: false
+        args: [--range, origin/main..HEAD]
+
+  - repo: local
+    hooks:
+      - id: dprint
+        name: dprint
+        entry: dprint check --allow-no-files
+        language: system
+        types_or: [markdown, json, toml]
+        stages: [pre-commit]
+
+      - id: rustfmt
+        name: rustfmt
+        entry: rustfmt --edition 2024
+        language: system
+        types: [rust]
+        stages: [pre-commit]
+
+      - id: cargo-clippy
+        name: cargo clippy
+        entry: cargo clippy --workspace --all-targets --locked -- -D warnings
+        language: system
+        types: [rust]
+        pass_filenames: false
+        stages: [pre-push]

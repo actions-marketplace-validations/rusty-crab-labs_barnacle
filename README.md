@@ -1,0 +1,112 @@
+# Barnacle
+
+[![Quality](https://img.shields.io/github/actions/workflow/status/rusty-crab-labs/barnacle/ci-quality.yml?branch=main&style=flat-square&label=Quality)](https://github.com/rusty-crab-labs/barnacle/actions/workflows/ci-quality.yml)
+[![Rust](https://img.shields.io/github/actions/workflow/status/rusty-crab-labs/barnacle/ci-rust.yml?branch=main&style=flat-square&label=Rust)](https://github.com/rusty-crab-labs/barnacle/actions/workflows/ci-rust.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](./LICENSE)
+
+Rust CLI (`barnacle`) and GitHub Action that summarizes CI test runs, code
+coverage, workflow job timings, and cache hits into a single multi-job sticky
+comment on pull requests.
+
+## Supported Formats
+
+- **Tests:** JUnit XML (`cargo nextest`, `pytest`, `vitest`, `jest-junit`,
+  `gotestsum`, Maven Surefire / Gradle) and `cargo test` output (human-readable
+  stdout and libtest JSON).
+- **Coverage:** LCOV (`cargo llvm-cov --lcov`, `vitest`/`jest`, `pytest-cov`),
+  `cargo llvm-cov --json`, and Cobertura XML (`pytest-cov`, `gocover-cobertura`,
+  Java Cobertura).
+- **Workflow timing & cache signals:** Reads step durations, queue wait, and
+  cache restore/save steps from the GitHub Actions API (plus optional explicit
+  `cache-hit` input from `actions/cache` or `Swatinem/rust-cache`).
+
+## Quickstart (GitHub Action)
+
+Grant `pull-requests: write` to the workflow or job and add `rusty-crab-labs/barnacle@v1`
+at the end of each test job with `if: always()`:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  rust:
+    name: Run Rust tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust cache
+        id: cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run nextest and coverage
+        run: cargo llvm-cov nextest --lcov --output-path coverage/lcov.info --profile ci
+
+      - name: Audit Rust CI
+        if: always()
+        uses: rusty-crab-labs/barnacle@v1
+        with:
+          flag: rust
+          junit: target/nextest/ci/junit.xml
+          coverage: coverage/lcov.info
+          cache-hit: ${{ steps.cache.outputs.cache-hit }}
+```
+
+Multiple jobs in the same workflow (`rust`, `ui`, `python`, `go`) merge their
+results into a single `<!-- barnacle:summary -->` sticky PR comment keyed by
+`(job_name, flag)`, resetting automatically when a new commit is pushed.
+
+For large parallel build matrices, each job can write a `summary-out` artifact
+and a single downstream summary job can run `barnacle comment --summary "summaries/**/*.json"`
+to avoid concurrent comment edits.
+
+## CLI Usage
+
+```shell
+# Parse test and coverage reports into a JobSummary JSON file
+barnacle analyze \
+  --flag rust \
+  --job-timing false \
+  --junit target/nextest/ci/junit.xml \
+  --coverage coverage/lcov.info \
+  --out rust-summary.json
+
+# Render Markdown locally from one or more JobSummary files
+barnacle render --summary "*-summary.json"
+
+# Upsert the sticky comment on pull request #42
+barnacle comment --repo owner/repo --pr 42 --summary "*-summary.json"
+```
+
+## Repository Layout
+
+```text
+barnacle/
+  .github/workflows/       # Quality, Rust coverage, and release workflows
+  .pre-commit-config.yaml  # prek hooks (typos, convcommit, dprint, rustfmt, clippy)
+  Cargo.toml               # Single root Cargo workspace (lockstep versions via knope)
+  action.yml               # Composite GitHub Action entrypoint
+  crates/
+    barnacle_core/         # Pure parsers and data models (zero I/O, zero presentation)
+    barnacle/              # `barnacle` CLI, GitHub API client, and GFM AST renderer
+  adr/                     # Architecture Decision Records
+  docs/                    # User and integration documentation
+  runbooks/                # Operational runbooks
+  Justfile                 # Developer recipe runner
+```
+
+## Local Development
+
+```shell
+# Install local git hooks
+just setup
+
+# Run the offline fixture smoke demo
+just demo
+
+# Run all quality checks, clippy, tests, and the 90% line coverage gate
+just verify
+```
