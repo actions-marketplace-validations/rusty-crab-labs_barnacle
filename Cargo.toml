@@ -6,14 +6,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/rusty-crab-labs/barnacle"
 rust-version = "1.100"
 
 [workspace.dependencies]
-barnacle_core = { path = "crates/barnacle_core", version = "0.1.0" }
+barnacle_core = { path = "crates/barnacle_core", version = "0.1.1" }
 
 anyhow = "1"
 base64 = "0.23"
