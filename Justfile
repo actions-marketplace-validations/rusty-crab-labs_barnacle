@@ -44,15 +44,15 @@ coverage:
 
 # Run the barnacle CLI
 run *args:
-    cargo run -q -p barnacle -- {{args}}
+    cargo run -q -p barnacle_cli -- {{args}}
 
 # Render the Markdown summary for the bundled fixtures (offline smoke test)
 demo:
     #!/usr/bin/env bash
     set -euo pipefail
-    fixtures=crates/barnacle/tests/fixtures
+    fixtures=crates/barnacle_cli/tests/fixtures
     out="$(mktemp)"
     trap 'rm -f "$out"' EXIT
-    cargo run -q -p barnacle -- analyze --flag rust --job-timing false \
+    cargo run -q -p barnacle_cli -- analyze --flag rust --job-timing false \
         --tests "$fixtures/nextest-junit.xml" --coverage "$fixtures/lcov.info" --out "$out"
-    cargo run -q -p barnacle -- render --summary "$out"
+    cargo run -q -p barnacle_cli -- render --summary "$out"

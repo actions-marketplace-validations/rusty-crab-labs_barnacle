@@ -53,7 +53,7 @@ jobs:
           cargo llvm-cov --workspace --locked --lcov --output-path lcov.info --fail-under-lines 90 2>&1 | tee cargo-test.log
 
       - name: Build release CLI for dogfooding
-        run: cargo build --release --locked -p barnacle
+        run: cargo build --release --locked -p barnacle_cli
 
       - name: Audit CI run with barnacle
         if: always()

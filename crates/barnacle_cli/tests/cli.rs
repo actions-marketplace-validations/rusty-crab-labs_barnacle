@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use barnacle::run_from_args;
+use barnacle_cli::run_from_args;
 use barnacle_core::model::JobSummary;
 
 fn barnacle_bin() -> &'static str {
@@ -89,7 +89,7 @@ fn analyze_and_render_multi_job_rollup_without_state_blob() {
     };
     fs::write(
         &existing_sticky,
-        barnacle::report::render_sticky_comment(&[py_job], None),
+        barnacle_cli::report::render_sticky_comment(&[py_job], None),
     )
     .unwrap();
 
@@ -264,7 +264,7 @@ fn sticky_comment_creates_merges_and_cleans_duplicates_over_http() {
                     head_sha: Some("deadbeef1234".to_owned()),
                     ..JobSummary::new("Go tests", "go")
                 };
-                let dup_body = barnacle::report::render_sticky_comment(&[raced_job], None);
+                let dup_body = barnacle_cli::report::render_sticky_comment(&[raced_job], None);
                 let dup_id = st.next_id;
                 st.next_id += 1;
                 st.comments.push((dup_id, dup_body));

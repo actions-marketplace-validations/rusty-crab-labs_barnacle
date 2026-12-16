@@ -2,6 +2,8 @@
 
 [![Quality](https://img.shields.io/github/actions/workflow/status/rusty-crab-labs/barnacle/ci-quality.yml?branch=main&style=flat-square&label=Quality)](https://github.com/rusty-crab-labs/barnacle/actions/workflows/ci-quality.yml)
 [![Rust](https://img.shields.io/github/actions/workflow/status/rusty-crab-labs/barnacle/ci-rust.yml?branch=main&style=flat-square&label=Rust)](https://github.com/rusty-crab-labs/barnacle/actions/workflows/ci-rust.yml)
+[![crates.io](https://img.shields.io/crates/v/barnacle_cli?style=flat-square)](https://crates.io/crates/barnacle_cli)
+[![docs.rs](https://img.shields.io/docsrs/barnacle_core?style=flat-square)](https://docs.rs/barnacle_core)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue?style=flat-square)](./LICENSE)
 
 Rust CLI (`barnacle`) and GitHub Action that summarizes CI test runs, code
@@ -65,6 +67,14 @@ to avoid concurrent comment edits.
 
 ## CLI Usage
 
+Install the `barnacle` binary from crates.io (or with `cargo-binstall`):
+
+```shell
+cargo install barnacle_cli --locked
+# or
+cargo binstall barnacle_cli
+```
+
 ```shell
 # Parse test and coverage reports into a JobSummary JSON file
 barnacle analyze \
@@ -91,7 +101,7 @@ barnacle/
   action.yml               # Composite GitHub Action entrypoint
   crates/
     barnacle_core/         # Pure parsers and data models (zero I/O, zero presentation)
-    barnacle/              # `barnacle` CLI, GitHub API client, and GFM AST renderer
+    barnacle_cli/          # `barnacle` CLI, GitHub API client, and GFM AST renderer
   adr/                     # Architecture Decision Records
   docs/                    # User and integration documentation
   runbooks/                # Operational runbooks

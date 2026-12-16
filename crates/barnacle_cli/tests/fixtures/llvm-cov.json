@@ -5,7 +5,7 @@
     {
       "files": [
         {
-          "filename": "crates/barnacle/src/main.rs",
+          "filename": "crates/barnacle_cli/src/main.rs",
           "summary": {
             "lines": { "count": 80, "covered": 68 },
             "branches": { "count": 12, "covered": 9 }

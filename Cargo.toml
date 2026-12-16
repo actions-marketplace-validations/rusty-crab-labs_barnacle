@@ -1,13 +1,15 @@
 [workspace]
 resolver = "3"
 members = [
-  "crates/barnacle",
+  "crates/barnacle_cli",
   "crates/barnacle_core",
 ]
 
 [workspace.package]
 version = "0.1.1"
+categories = ["command-line-utilities", "development-tools::testing"]
 edition = "2024"
+keywords = ["ci", "github-actions", "junit", "coverage", "testing"]
 license = "Apache-2.0"
 repository = "https://github.com/rusty-crab-labs/barnacle"
 rust-version = "1.100"

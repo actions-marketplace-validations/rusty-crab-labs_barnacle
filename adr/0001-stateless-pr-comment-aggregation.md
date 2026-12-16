@@ -23,7 +23,7 @@ We will keep `crates/barnacle_core` limited to pure parsers (`junit`,
 (`JobSummary` and related types), with zero filesystem I/O, network I/O, or
 Markdown presentation logic.
 
-Presentation and stateless PR comment merging live in `crates/barnacle`:
+Presentation and stateless PR comment merging live in `crates/barnacle_cli`:
 
 - `report::SummaryView` aggregates `[JobSummary]` into a typed view struct, and
   `markdown::Document` renders it through a small GFM block AST (`Heading`,
