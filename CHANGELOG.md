@@ -1,6 +1,13 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.1.4 (2026-12-18)
+
+### Features
+
+- hint at the missing scope on a jobs 403
+- link each job row to its run or job
+
 ## 0.1.3 (2026-12-16)
 
 ### Features
