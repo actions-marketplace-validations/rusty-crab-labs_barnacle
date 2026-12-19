@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.1.8 (2026-12-19)
+
+### Fixes
+
+- show GoogleTest names once
+
 ## 0.1.7 (2026-12-19)
 
 ### Fixes
