@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.1.6 (2026-12-19)
+
+### Fixes
+
+- truncate the short SHA on a char boundary
+
 ## 0.1.5 (2026-12-18)
 
 ### Features
