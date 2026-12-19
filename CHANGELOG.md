@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.1.10 (2026-12-19)
+
+### Features
+
+- add the ingest v1 contract
+
 ## 0.1.9 (2026-12-19)
 
 ### Features
