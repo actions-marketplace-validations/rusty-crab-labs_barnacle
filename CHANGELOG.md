@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.1.7 (2026-12-19)
+
+### Fixes
+
+- merge same-file coverage by line union
+
 ## 0.1.6 (2026-12-19)
 
 ### Fixes
