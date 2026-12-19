@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.1.9 (2026-12-19)
+
+### Features
+
+- show wall-clock and compute totals
+
 ## 0.1.8 (2026-12-19)
 
 ### Fixes
