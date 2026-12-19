@@ -661,6 +661,350 @@ fn comment_subcommand_handles_non_pr_and_403_fork_permissions() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Serve one `200 OK` JSON response on a loopback port; returns the base URL.
+fn serve_json_once(body: &'static str) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = read_http_request(&mut stream);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(reply.as_bytes()).unwrap();
+    });
+    (format!("http://{addr}"), server)
+}
+
+/// Spawned rather than in-process: the defaults come from Actions env vars,
+/// which are set on CI runners and must be controlled per run.
+fn analyze_cmd(out: &Path) -> Command {
+    let mut cmd = barnacle_cmd();
+    cmd.args(["analyze", "--out", out.to_str().unwrap()])
+        .env_remove("GITHUB_JOB")
+        .env_remove("GITHUB_WORKFLOW")
+        .env_remove("GITHUB_EVENT_PATH")
+        .env_remove("GITHUB_SHA")
+        .env_remove("RUNNER_NAME");
+    cmd
+}
+
+fn read_summary(path: &Path) -> JobSummary {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn analyze_adopts_the_api_job_name_and_actions_env() {
+    let (api_url, server) = serve_json_once(
+        r#"{"jobs":[{"name":"Run build tests","status":"in_progress","started_at":"2026-12-15T00:00:02Z","steps":[]}]}"#,
+    );
+    let dir = temp_dir("api-job-name");
+    let out = dir.join("out.json");
+    let event = dir.join("event.json");
+    fs::write(&event, r#"{"pull_request":{"head":{"sha":"feedface"}}}"#).unwrap();
+
+    let status = analyze_cmd(&out)
+        .args(["--repo", "o/r", "--run-id", "9", "--github-token", "t"])
+        .args(["--api-url", &api_url])
+        .env("GITHUB_JOB", "build")
+        .env("GITHUB_WORKFLOW", "CI")
+        .env("GITHUB_EVENT_PATH", &event)
+        .env("GITHUB_SHA", "not-the-pr-head")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    server.join().unwrap();
+
+    let summary = read_summary(&out);
+    assert_eq!(summary.flag, "build", "flag defaults to $GITHUB_JOB");
+    assert_eq!(summary.job_name, "Run build tests", "API display name wins");
+    assert_eq!(
+        summary.key, "Run build tests [build]",
+        "key follows the name"
+    );
+    assert_eq!(summary.workflow.as_deref(), Some("CI"));
+    assert_eq!(
+        summary.head_sha.as_deref(),
+        Some("feedface"),
+        "PR head beats $GITHUB_SHA"
+    );
+    assert!(summary.job.is_some());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn analyze_keeps_an_explicit_job_name_over_the_api_name() {
+    let (api_url, server) = serve_json_once(
+        r#"{"jobs":[{"name":"Run build tests","status":"in_progress","started_at":"2026-12-15T00:00:02Z","steps":[]}]}"#,
+    );
+    let dir = temp_dir("explicit-job-name");
+    let out = dir.join("out.json");
+
+    let status = analyze_cmd(&out)
+        .args(["--repo", "o/r", "--run-id", "9", "--github-token", "t"])
+        .args([
+            "--api-url",
+            &api_url,
+            "--flag",
+            "rust",
+            "--job-name",
+            "build",
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    server.join().unwrap();
+
+    let summary = read_summary(&out);
+    assert_eq!(summary.job_name, "build");
+    assert_eq!(summary.key, "build [rust]");
+    assert_eq!(summary.job.unwrap().name, "Run build tests");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn analyze_falls_back_to_default_flag_and_github_sha() {
+    let dir = temp_dir("env-fallbacks");
+    let out = dir.join("out.json");
+
+    let status = analyze_cmd(&out)
+        .args(["--job-timing", "false", "--head-sha", "  "])
+        .env("GITHUB_SHA", "cafe")
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let summary = read_summary(&out);
+    assert_eq!(summary.flag, "default");
+    assert_eq!(summary.job_name, "default");
+    assert_eq!(summary.key, "default");
+    assert_eq!(summary.workflow, None);
+    assert_eq!(
+        summary.head_sha.as_deref(),
+        Some("cafe"),
+        "blank --head-sha is ignored"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn analyze_names_the_file_that_failed_to_read_or_parse() {
+    let dir = temp_dir("bad-inputs");
+    let garbage = dir.join("garbage.txt");
+    let not_utf8 = dir.join("not-utf8.bin");
+    fs::write(&garbage, "not a report").unwrap();
+    fs::write(&not_utf8, [0xff, 0xfe, 0x00]).unwrap();
+
+    for (arg, path, expected) in [
+        ("--junit", &garbage, "failed to parse JUnit XML"),
+        ("--junit", &not_utf8, "failed to read JUnit file"),
+        ("--tests", &garbage, "failed to parse test report"),
+        ("--tests", &not_utf8, "failed to read test report"),
+        ("--coverage", &garbage, "failed to parse coverage file"),
+        ("--coverage", &not_utf8, "failed to read coverage file"),
+    ] {
+        let err = run_from_args([
+            "barnacle",
+            "analyze",
+            "--job-timing",
+            "false",
+            arg,
+            path.to_str().unwrap(),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains(expected), "{arg}: {err:#}");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+fn write_summary_file(dir: &Path) -> PathBuf {
+    let path = dir.join("summary.json");
+    let job = JobSummary {
+        head_sha: Some("abc1234def".to_owned()),
+        ..JobSummary::new("Rust tests", "rust")
+    };
+    fs::write(&path, serde_json::to_string(&job).unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn render_and_refresh_reject_unusable_summary_inputs() {
+    let dir = temp_dir("render-errors");
+    let summary = write_summary_file(&dir);
+    let not_utf8 = dir.join("not-utf8.json");
+    let invalid = dir.join("invalid.json");
+    fs::write(&not_utf8, [0xff, 0xfe]).unwrap();
+    fs::write(&invalid, "{}").unwrap();
+    let summary = summary.to_str().unwrap();
+    let missing = dir.join("missing.md");
+
+    let cases: [(&[&str], &str); 6] = [
+        (&["render", "--summary", ""], "no summary files matched"),
+        // A pattern matching only a directory counts as matching nothing.
+        (
+            &["render", "--summary", dir.to_str().unwrap()],
+            "matched no files",
+        ),
+        (
+            &["render", "--summary", not_utf8.to_str().unwrap()],
+            "failed to read summary",
+        ),
+        (
+            &["render", "--summary", invalid.to_str().unwrap()],
+            "invalid JobSummary JSON",
+        ),
+        (
+            &[
+                "render",
+                "--summary",
+                summary,
+                "--existing",
+                missing.to_str().unwrap(),
+            ],
+            "failed to read",
+        ),
+        (
+            &[
+                "refresh",
+                "--summary",
+                "# only a comment",
+                "--repo",
+                "o/r",
+                "--run-id",
+                "1",
+                "--github-token",
+                "t",
+            ],
+            "no summary files matched",
+        ),
+    ];
+    for (args, expected) in cases {
+        let argv = std::iter::once("barnacle").chain(args.iter().copied());
+        let err = run_from_args(argv).unwrap_err();
+        assert!(err.to_string().contains(expected), "{args:?}: {err:#}");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn expand_patterns_reports_unreadable_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("glob-unreadable");
+    let locked = dir.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root ignores directory permissions; only assert where they apply.
+    if fs::read_dir(&locked).is_err() {
+        let pattern = format!("{}/*.json", locked.display());
+        let err = run_from_args(["barnacle", "render", "--summary", &pattern]).unwrap_err();
+        assert!(err.to_string().contains("attempting to read"), "{err:#}");
+    }
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn render_links_the_env_repo_and_writes_the_step_summary() {
+    let dir = temp_dir("render-env");
+    let summary = write_summary_file(&dir);
+    let step = dir.join("step.md");
+
+    let output = barnacle_cmd()
+        .args([
+            "render",
+            "--step-summary",
+            "--summary",
+            summary.to_str().unwrap(),
+        ])
+        .env("GITHUB_SERVER_URL", "https://ghe.example/")
+        .env("GITHUB_REPOSITORY", "o/r")
+        .env("GITHUB_STEP_SUMMARY", &step)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("(https://ghe.example/o/r/commit/abc1234def)"),
+        "{stdout}"
+    );
+    assert!(
+        fs::read_to_string(&step)
+            .unwrap()
+            .contains("Barnacle CI Summary")
+    );
+
+    // No repo in the env: no commit link, and no step summary to append to.
+    let output = barnacle_cmd()
+        .args([
+            "render",
+            "--step-summary",
+            "--summary",
+            summary.to_str().unwrap(),
+        ])
+        .env_remove("GITHUB_REPOSITORY")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("Commit: `abc1234`") && !stdout.contains("/commit/"),
+        "{stdout}"
+    );
+
+    // A step summary path that cannot be opened for append is an error.
+    let output = barnacle_cmd()
+        .args([
+            "render",
+            "--step-summary",
+            "--summary",
+            summary.to_str().unwrap(),
+        ])
+        .env("GITHUB_STEP_SUMMARY", &dir)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("failed to open GITHUB_STEP_SUMMARY"),
+        "{stderr}"
+    );
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn run_warns_when_a_pr_lacks_repo_or_token_and_skips_without_a_pr() {
+    let dir = temp_dir("run-no-token");
+    let run = |extra: &[&str]| {
+        barnacle_cmd()
+            .current_dir(&dir)
+            .args(["run", "--job-timing", "false", "--step-summary", "false"])
+            .args(["--out", "summary.json"])
+            .args(extra)
+            .env_remove("GITHUB_REPOSITORY")
+            .env_remove("GITHUB_TOKEN")
+            .env_remove("GITHUB_EVENT_PATH")
+            .env_remove("GITHUB_REF")
+            .output()
+            .unwrap()
+    };
+
+    let with_pr = run(&["--pr", "5"]);
+    assert!(with_pr.status.success());
+    let stderr = String::from_utf8(with_pr.stderr).unwrap();
+    assert!(stderr.contains("PR detected, but"), "{stderr}");
+
+    let without_pr = run(&[]);
+    assert!(without_pr.status.success());
+    assert!(String::from_utf8(without_pr.stderr).unwrap().is_empty());
+    // `--out` with a bare file name resolves against the working directory.
+    assert!(dir.join("summary.json").is_file());
+    let _ = fs::remove_dir_all(dir);
+}
+
 fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String, String) {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];

@@ -1,6 +1,8 @@
 //! Data model shared by the parsers, the report renderer, and the JSON
 //! summary that each CI job emits.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 /// Bumped when [`JobSummary`] changes incompatibly. Summaries embedded in
@@ -57,7 +59,13 @@ pub struct TestRef {
 
 impl TestRef {
     pub fn display_name(&self) -> String {
-        if self.suite.is_empty() {
+        // GoogleTest/ctest JUnit puts the full `Suite.Test` id in both
+        // `classname` and `name`; prefixing it again would double it.
+        let qualified = self
+            .name
+            .strip_prefix(self.suite.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', ':']));
+        if self.suite.is_empty() || qualified {
             self.name.clone()
         } else {
             format!("{}::{}", self.suite, self.name)
@@ -163,10 +171,45 @@ impl CoverageFormat {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FileCoverage {
     pub path: String,
-    pub lines_covered: u64,
-    pub lines_total: u64,
+    pub lines: LineCoverage,
     pub branches_covered: u64,
     pub branches_total: u64,
+}
+
+/// Line coverage for one file. `Detailed` keeps per-line hit counts, so reports
+/// covering overlapping lines of the same file union correctly. `Counts` holds
+/// aggregate totals from formats that report no line numbers (cargo llvm-cov
+/// JSON, LCOV `LF`/`LH` summaries, and `<totals>` fallbacks); without line
+/// numbers those can only be merged by taking the larger side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineCoverage {
+    Detailed(BTreeMap<u64, u64>),
+    Counts { covered: u64, total: u64 },
+}
+
+impl Default for LineCoverage {
+    fn default() -> Self {
+        Self::Counts {
+            covered: 0,
+            total: 0,
+        }
+    }
+}
+
+impl LineCoverage {
+    pub fn covered(&self) -> u64 {
+        match self {
+            Self::Detailed(lines) => lines.values().filter(|&&hits| hits > 0).count() as u64,
+            Self::Counts { covered, .. } => *covered,
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        match self {
+            Self::Detailed(lines) => lines.len() as u64,
+            Self::Counts { total, .. } => *total,
+        }
+    }
 }
 
 /// Parsed coverage report, normalized to per-file totals.
@@ -223,6 +266,11 @@ pub struct JobTiming {
     pub name: String,
     /// Wall-clock time from job start until the report was generated.
     pub duration_ms: u64,
+    /// Job start as Unix epoch milliseconds. With `duration_ms` it places
+    /// the job on a timeline, so a rollup can compute elapsed wall-clock
+    /// time across jobs that ran in parallel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
     pub queue_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slowest_steps: Vec<StepTiming>,
@@ -433,6 +481,19 @@ mod tests {
             .display_name(),
             "pkg::only_name"
         );
+        let named = |suite: &str, name: &str| {
+            TestRef {
+                suite: suite.to_owned(),
+                name: name.to_owned(),
+                ..TestRef::default()
+            }
+            .display_name()
+        };
+        assert_eq!(named("Compute.Adds", "Compute.Adds"), "Compute.Adds");
+        assert_eq!(named("Compute", "Compute.Adds"), "Compute.Adds");
+        assert_eq!(named("mod", "mod::case"), "mod::case");
+        // A shared prefix that is not a separator boundary is not qualified.
+        assert_eq!(named("Compute", "ComputeAdds"), "Compute::ComputeAdds");
 
         assert_eq!(seconds_to_ms(-1.0), 0);
         assert_eq!(seconds_to_ms(f64::NAN), 0);
@@ -447,6 +508,7 @@ mod tests {
         job.job = Some(JobTiming {
             name: "rust".to_owned(),
             duration_ms: 100,
+            started_at_ms: None,
             queue_ms: 0,
             slowest_steps: vec![StepTiming {
                 name: "step".to_owned(),

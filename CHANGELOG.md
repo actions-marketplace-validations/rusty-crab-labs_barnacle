@@ -1,6 +1,30 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.1.9 (2026-12-19)
+
+### Features
+
+- show wall-clock and compute totals
+
+## 0.1.8 (2026-12-19)
+
+### Fixes
+
+- show GoogleTest names once
+
+## 0.1.7 (2026-12-19)
+
+### Fixes
+
+- merge same-file coverage by line union
+
+## 0.1.6 (2026-12-19)
+
+### Fixes
+
+- truncate the short SHA on a char boundary
+
 ## 0.1.5 (2026-12-18)
 
 ### Features
