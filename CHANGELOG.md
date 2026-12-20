@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.1.15 (2026-12-20)
+
+### Fixes
+
+- group tests across jobs
+
 ## 0.1.14 (2026-12-20)
 
 ### Fixes
