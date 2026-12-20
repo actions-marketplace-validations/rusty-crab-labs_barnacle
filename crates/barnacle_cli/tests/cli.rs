@@ -369,8 +369,9 @@ fn sticky_comment_creates_merges_and_cleans_duplicates_over_http() {
     let server = thread::spawn(move || {
         // Job 1 (`run`): GET jobs, GET comments, POST comment.
         // Job 2 (`run`): GET jobs (unmatched job warning), GET comments (2 markers),
-        //                PATCH primary, DELETE duplicate.
-        for _ in 0..7 {
+        //                PATCH primary, DELETE duplicate, then (inside GitHub
+        //                Actions) GET comments to check its results were kept.
+        for _ in 0..8 {
             let (mut stream, _) = listener.accept().unwrap();
             let (method, path, body) = read_http_request(&mut stream);
             let mut st = server_state.lock().unwrap();
@@ -937,7 +938,7 @@ fn render_links_the_env_repo_and_writes_the_step_summary() {
     assert!(
         fs::read_to_string(&step)
             .unwrap()
-            .contains("Barnacle CI Summary")
+            .contains("## Barnacle CI\n")
     );
 
     // No repo in the env: no commit link, and no step summary to append to.
