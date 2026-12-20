@@ -1,6 +1,14 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.1.14 (2026-12-20)
+
+### Fixes
+
+- span the newest attempt
+- verify the PR comment
+- use the Barnacle CI name
+
 ## 0.1.13 (2026-12-20)
 
 ### Features
