@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.1.12 (2026-12-20)
+
+### Features
+
+- add the ingest command
+
 ## 0.1.11 (2026-12-20)
 
 ### Features
