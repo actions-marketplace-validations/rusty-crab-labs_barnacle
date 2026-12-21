@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "barnacle_cli"
-version = "0.1.15"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "barnacle_core",
@@ -97,6 +97,7 @@ dependencies = [
  "clap",
  "flate2",
  "glob",
+ "jiff",
  "prost",
  "serde",
  "serde_json",
@@ -105,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "barnacle_core"
-version = "0.1.15"
+version = "0.1.18"
 dependencies = [
  "jiff",
  "roxmltree",
@@ -116,9 +117,10 @@ dependencies = [
 
 [[package]]
 name = "barnacle_proto"
-version = "0.1.15"
+version = "0.1.18"
 dependencies = [
  "prost",
+ "prost-types",
 ]
 
 [[package]]
@@ -697,6 +699,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "prost-types"
+version = "0.14.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
+dependencies = [
+ "prost",
 ]
 
 [[package]]
