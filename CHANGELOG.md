@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.1.18 (2026-12-21)
+
+### Features
+
+- mark flaky retries
+
 ## 0.1.17 (2026-12-21)
 
 ### Features
