@@ -1,6 +1,24 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.2.0 (2026-12-24)
+
+### Breaking Changes
+
+- add the head commit to ingest
+
+## 0.1.20 (2026-12-24)
+
+### Features
+
+- add the view builder
+
+## 0.1.19 (2026-12-24)
+
+### Features
+
+- add PR comment handoff fields
+
 ## 0.1.18 (2026-12-21)
 
 ### Features

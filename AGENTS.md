@@ -12,13 +12,20 @@ Actions job timings into multi-job sticky pull request summaries.
 
 - `crates/barnacle_core`: pure parsers and data models (`JobSummary`, etc.) with
   zero filesystem I/O, network I/O, or presentation code.
-- `crates/barnacle_cli`: `barnacle` CLI binary, GitHub REST client, GFM AST
-  renderer, and deflate-compressed sticky comment state merging.
+- `crates/barnacle_report`: summaries from plain job results (view model and
+  its builder, value formatting, GFM block AST), with no I/O and no dependency
+  on the parsers.
+- `crates/barnacle_cli`: `barnacle` CLI binary, GitHub REST client, conversion
+  of job summaries to `barnacle_report` results, and deflate-compressed sticky
+  comment state merging.
 - `proto/`: Protobuf schemas (`buf`) for the control-plane ingest API, the
   source of truth for `crates/barnacle_proto`.
 - `crates/barnacle_proto`: Rust types generated from `proto/` with `buf generate`.
   The generated code is committed; regenerate it with `just proto-gen`, never
-  edit it by hand.
+  edit it by hand. A new field is wire compatible but breaks Rust code that
+  builds the message as a struct literal, so mark the commit breaking
+  (`feat(proto)!:`). knope then bumps the minor version, and dependents built
+  against an older `barnacle_proto` keep resolving to it.
 
 ## Workflow
 

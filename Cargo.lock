@@ -88,11 +88,12 @@ dependencies = [
 
 [[package]]
 name = "barnacle_cli"
-version = "0.1.18"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "barnacle_core",
  "barnacle_proto",
+ "barnacle_report",
  "base64",
  "clap",
  "flate2",
@@ -106,7 +107,7 @@ dependencies = [
 
 [[package]]
 name = "barnacle_core"
-version = "0.1.18"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "roxmltree",
@@ -117,11 +118,15 @@ dependencies = [
 
 [[package]]
 name = "barnacle_proto"
-version = "0.1.18"
+version = "0.2.0"
 dependencies = [
  "prost",
  "prost-types",
 ]
+
+[[package]]
+name = "barnacle_report"
+version = "0.2.0"
 
 [[package]]
 name = "base64"
