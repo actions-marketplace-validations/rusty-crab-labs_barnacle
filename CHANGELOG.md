@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.1.20 (2026-12-24)
+
+### Features
+
+- add the view builder
+
 ## 0.1.19 (2026-12-24)
 
 ### Features
