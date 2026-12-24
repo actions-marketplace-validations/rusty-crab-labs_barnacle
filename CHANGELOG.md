@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.2.0 (2026-12-24)
+
+### Breaking Changes
+
+- add the head commit to ingest
+
 ## 0.1.20 (2026-12-24)
 
 ### Features
