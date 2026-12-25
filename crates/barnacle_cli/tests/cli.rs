@@ -8,7 +8,9 @@ use std::thread;
 
 use barnacle_cli::run_from_args;
 use barnacle_core::model::{JobSummary, KnownFlaky};
-use barnacle_proto::ingest::v1::{DurationBaseline, FlakyTest, IngestRequest, IngestResponse};
+use barnacle_proto::ingest::v1::{
+    CommentWriter, DurationBaseline, FlakyTest, IngestRequest, IngestResponse, TestStatus,
+};
 use flate2::read::GzDecoder;
 use prost::Message;
 
@@ -662,6 +664,68 @@ fn comment_subcommand_handles_non_pr_and_403_fork_permissions() {
     assert!(strict_err.to_string().contains("lacks permission"));
 
     server.join().unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn comment_subcommand_skips_a_pr_with_too_many_comments_to_scan() {
+    let dir = temp_dir("too-many-comments");
+    let summary_json = dir.join("job.json");
+    run_from_args([
+        "barnacle",
+        "analyze",
+        "--flag",
+        "rust",
+        "--job-timing",
+        "false",
+        "--coverage",
+        fixture("lcov.info").to_str().unwrap(),
+        "--out",
+        summary_json.to_str().unwrap(),
+    ])
+    .unwrap();
+
+    // Every page is full and none holds the marker, so the scan stops at its
+    // page limit; any POST would create a possible duplicate.
+    let page = format!("[{}]", vec![r#"{"id":2,"body":"other"}"#; 100].join(","));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let methods = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&methods);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let (method, _, _) = read_http_request(&mut stream);
+            seen.lock().unwrap().push(method);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        }
+    });
+
+    run_from_args([
+        "barnacle",
+        "comment",
+        "--summary",
+        summary_json.to_str().unwrap(),
+        "--repo",
+        "o/r",
+        "--pr",
+        "12",
+        "--github-token",
+        "t",
+        "--api-url",
+        &format!("http://{addr}"),
+        "--step-summary",
+        "false",
+    ])
+    .unwrap();
+
+    let methods = methods.lock().unwrap();
+    assert_eq!(methods.len(), 100);
+    assert!(methods.iter().all(|m| m == "GET"));
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1328,4 +1392,97 @@ fn run_uploads_when_ingest_is_enabled() {
     let (_, upload) = server.join().unwrap();
     assert_eq!(upload.path, "/v1/ingest");
     let _ = fs::remove_dir_all(dir);
+}
+
+/// `barnacle run` on PR #7 with ingest, where the upload returns `writer`;
+/// returns stderr and the decoded upload. GitHub is unreachable, so a test
+/// that expects no comment fails if the CLI tries to write one.
+fn run_with_writer(writer: CommentWriter, name: &str, actions: bool) -> (String, IngestRequest) {
+    let response = IngestResponse {
+        comment_writer: writer.into(),
+        ..IngestResponse::default()
+    };
+    let (base, server) = serve_ingest("200 OK", response.encode_to_vec());
+    let dir = temp_dir(name);
+    let mut cmd = barnacle_cmd();
+    if actions {
+        cmd.env("GITHUB_ACTIONS", "true");
+    }
+    let output = cmd
+        .current_dir(&dir)
+        .args([
+            "run",
+            "--junit",
+            fixture("nextest-junit.xml").to_str().unwrap(),
+            "--ingest",
+            "--pr",
+            "7",
+            "--step-summary",
+            "false",
+            "--job-timing",
+            "false",
+            "--out",
+            "summary.json",
+            "--repo",
+            "o/r",
+            "--api-url",
+            "http://127.0.0.1:1",
+            "--barnacle-api-url",
+            &base,
+        ])
+        .env_remove("GITHUB_TOKEN")
+        .env("ACTIONS_ID_TOKEN_REQUEST_URL", format!("{base}/token"))
+        .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runner-token")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+    let (_, upload) = server.join().unwrap();
+    let mut raw = Vec::new();
+    GzDecoder::new(upload.body.as_slice())
+        .read_to_end(&mut raw)
+        .unwrap();
+    let _ = fs::remove_dir_all(dir);
+    (stderr, IngestRequest::decode(raw.as_slice()).unwrap())
+}
+
+#[test]
+fn run_leaves_the_comment_to_the_app_when_the_api_says_so() {
+    let (stderr, request) = run_with_writer(CommentWriter::App, "run-app-comment", false);
+    assert!(
+        stderr.contains("the Barnacle App writes the PR #7 comment"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("GITHUB_TOKEN is unset"), "{stderr}");
+    assert!(request.defer_comment);
+    let failed: Vec<_> = request
+        .tests
+        .iter()
+        .filter(|t| t.status() == TestStatus::Failed)
+        .collect();
+    assert!(!failed.is_empty());
+    assert!(failed.iter().all(|t| t.message.is_some()));
+    assert!(
+        request
+            .tests
+            .iter()
+            .filter(|t| t.status() != TestStatus::Failed)
+            .all(|t| t.message.is_none())
+    );
+}
+
+#[test]
+fn run_writes_the_comment_and_points_at_the_missing_permission() {
+    for (actions, prefix) in [(true, "::notice::barnacle: "), (false, "barnacle: ")] {
+        let (stderr, request) = run_with_writer(
+            CommentWriter::CliPermissionMissing,
+            "run-permission-missing",
+            actions,
+        );
+        assert!(request.defer_comment);
+        let notice = format!("{prefix}approve the Barnacle App's Pull requests write");
+        assert!(stderr.contains(&notice), "{stderr}");
+        // The CLI goes on to write the comment itself.
+        assert!(stderr.contains("GITHUB_TOKEN is unset"), "{stderr}");
+    }
 }
