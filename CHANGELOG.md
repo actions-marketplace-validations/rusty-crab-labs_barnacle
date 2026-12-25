@@ -1,6 +1,12 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.3.0 (2026-12-25)
+
+### Breaking Changes
+
+- show baselines
+
 ## 0.2.5 (2026-12-25)
 
 ### Features
