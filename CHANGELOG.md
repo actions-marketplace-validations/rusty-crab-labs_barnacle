@@ -1,6 +1,18 @@
 # Changelog
 
 All notable changes to Barnacle are documented in this file.
+## 0.2.5 (2026-12-25)
+
+### Features
+
+- add result alerts
+
+## 0.2.4 (2026-12-25)
+
+### Features
+
+- retry ingest API errors
+
 ## 0.2.3 (2026-12-25)
 
 ### Features
